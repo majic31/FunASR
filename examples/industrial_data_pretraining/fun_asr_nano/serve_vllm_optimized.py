@@ -30,10 +30,80 @@ import os
 import time
 import warnings
 
+import librosa
 import numpy as np
 import soundfile as sf
 import torch
-import librosa
+
+
+def _load_audio_universal(content: bytes) -> tuple:
+    """兼容所有格式的音频解码（wav/flac/aac/mp3/mp4/m4a 等）。
+
+    三路解码器，按速度/兼容性顺序尝试：
+      1. soundfile  —— 最快，支持 wav/flac/ogg 等 libsndfile 格式
+      2. torchaudio —— 支持 mp3/m4a/aac 等（需要 torchcodec，见 Dockerfile.vllm.gpu）
+      3. subprocess ffmpeg —— 终极兜底，直接 pipe stdin→stdout，
+                              支持所有 ffmpeg 能解码的格式（含裸 AAC/ADTS）
+
+    返回 (audio_data: np.ndarray[float32, shape=(N,)], sample_rate: int)
+    """
+    errors = []
+
+    # --- 第一路：soundfile（快，支持 wav/flac/ogg 等 libsndfile 格式）---
+    try:
+        buf = io.BytesIO(content)
+        data, sr = sf.read(buf, dtype="float32")
+        if data.ndim > 1:
+            data = data.mean(axis=1)  # (N, C) → (N,)
+        return data.astype("float32"), int(sr)
+    except Exception as e:
+        errors.append(f"soundfile: {e}")
+
+    # --- 第二路：torchaudio（支持 mp3/m4a/aac 等，需要 torchcodec）---
+    try:
+        import torchaudio
+        buf = io.BytesIO(content)
+        logger.debug("[audio] soundfile 不支持，尝试 torchaudio 解码")
+        waveform, sr = torchaudio.load(buf)  # shape=(C, N)
+        data = waveform.mean(dim=0).numpy()  # (C, N) → (N,)
+        logger.info(f"[audio] torchaudio 解码成功 sr={sr} samples={data.shape[0]}")
+        return data.astype("float32"), int(sr)
+    except Exception as e:
+        errors.append(f"torchaudio: {e}")
+        logger.warning(f"[audio] torchaudio 解码失败: {e}")
+
+    # --- 第三路：subprocess ffmpeg（终极兜底，兼容性最强）---
+    # ffmpeg 通过 stdin 读取原始字节，输出 signed-16bit PCM → numpy 解析。
+    # 每次有 5~20ms 进程 fork 开销，但对 ASR 场景（推理耗时秒级）影响可忽略。
+    try:
+        import subprocess
+        logger.warning("[audio] torchaudio 也失败，回退到 ffmpeg subprocess 解码（终极兜底）")
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-i", "pipe:0",           # 从 stdin 读取输入
+            "-vn",                    # 忽略视频流
+            "-acodec", "pcm_s16le",   # 输出 signed-16bit PCM
+            "-f", "s16le",            # 原始 PCM 格式（无容器）
+            "-ar", "16000",           # 直接输出 16kHz，省去后续 librosa.resample
+            "-ac", "1",               # 单声道
+            "pipe:1",                 # 输出到 stdout
+        ]
+        proc = subprocess.run(
+            cmd, input=content,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.decode(errors="replace").strip())
+        data = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+        logger.warning(f"[audio] ffmpeg subprocess 解码成功 sr=16000 samples={data.shape[0]}")
+        return data, 16000
+    except Exception as e:
+        errors.append(f"ffmpeg subprocess: {e}")
+
+    raise RuntimeError(
+        "音频解码失败，三种解码器均不支持该格式。详情：" + " | ".join(errors)
+    )
 
 warnings.filterwarnings('ignore')
 
@@ -120,8 +190,6 @@ _thread_pool: concurrent.futures.ThreadPoolExecutor = None
 # IO 专用线程池：sf.read / librosa.resample 等纯 CPU 操作放这里，
 # 与推理池分离，避免占用唯一的推理槽位。
 _io_thread_pool: concurrent.futures.ThreadPoolExecutor = None
-# ClusterBackend 单例：避免每次 SPK 请求都重建并迁移到 GPU
-_cluster_backend = None
 
 import threading
 # SPK 模型全局锁：ClusterBackend / _spk_model.generate 内部可能有共享 cache。
@@ -209,10 +277,7 @@ def load_engine(args):
             spk_kwargs["model"] = args.spk_model
 
         _spk_model = AutoModel(**spk_kwargs)
-        # 性能优化：提前构建 ClusterBackend 单例并迁移到目标设备，
-        # 避免每次请求重建 + GPU 迁移的开销。
-        _cluster_backend = ClusterBackend(merge_thr=0.78).to(args.device)
-        logger.info("ClusterBackend singleton initialized")
+        logger.info("SPK model loaded")
     else:
         logger.info("SPK disabled")
 
@@ -238,6 +303,7 @@ def process_audio(
     sr: int = 16000,
     language: str = None,
     hotwords=None,
+    use_itn: bool = True,
     use_vad: bool = True,
     use_spk: bool = False,
     use_timestamp: bool = False,
@@ -282,7 +348,7 @@ def process_audio(
         # vLLM 批量 ASR（所有段一次投入，充分利用 batch throughput）
         # max_new_tokens：每个 VAD 段通常是 1-2 句话，150 token 绰绰有余。
         # 降低此值可以减少 vLLM 自回归循环次数，明显缩短生成耗时。
-        gen_kwargs = {"max_new_tokens": int(os.environ.get("MAX_NEW_TOKENS", 150))}
+        gen_kwargs = {"max_new_tokens": int(os.environ.get("MAX_NEW_TOKENS", 150)), "itn": use_itn}
         if language:
             gen_kwargs["language"] = language
         if hotwords:
@@ -409,29 +475,34 @@ async def asr_endpoint(
     file: UploadFile = File(...),
     language: str = Form(default=None),
     hotwords: str = Form(default=""),
+    itn: bool = Form(default=True),
     spk: bool = Form(default=False),
     timestamp: bool = Form(default=True),
 ):
     """ASR 文件上传接口，返回 text + segments + timestamps + speaker。"""
     logger.info(
         f"[/asr] recv filename={file.filename!r} "
-        f"language={language!r} spk={spk} timestamp={timestamp}"
+        f"language={language!r} itn={itn} spk={spk} timestamp={timestamp}"
     )
     content = await file.read()
     file_size = len(content)
-    # 性能优化：sf.read 是纯 CPU/IO 操作，走独立 IO 线程池，
-    # 不与 vLLM 推理争抢唯一的 _thread_pool 槽位。
-    loop = asyncio.get_running_loop()
-    audio_data, sr = await loop.run_in_executor(
-        _io_thread_pool, lambda: sf.read(io.BytesIO(content))
-    )
-    hw_list = [w.strip() for w in hotwords.split(",") if w.strip()] if hotwords else None
+    # t0 从音频解码开始计，反映真实端到端延迟
+    # mp3/m4a/mp4 过 ffmpeg 解码可能耗时数百毫秒，计入 RTF 更准确
     t0 = time.perf_counter()
+    # 使用 _load_audio_universal 解码，兼容 wav/flac/aac/mp3/mp4 等所有 ffmpeg 支持的格式
+    loop = asyncio.get_running_loop()
+    try:
+        audio_data, sr = await loop.run_in_executor(
+                _io_thread_pool, lambda: _load_audio_universal(content)
+        )
+    except Exception as e:
+        logger.error(f"[/asr] audio decode failed filename={file.filename!r}: {e}")
+        raise HTTPException(status_code=400, detail=f"音频解码失败: {e}")
+    hw_list = [w.strip() for w in hotwords.split(",") if w.strip()] if hotwords else None
     result = await _run_in_pool(
-        process_audio, audio_data, sr, language, hw_list, True, spk, timestamp,
+        process_audio, audio_data, sr, language, hw_list, itn, True, spk, timestamp,
     )
-    t1 = time.perf_counter()
-    elapsed = round(t1 - t0, 3)
+    elapsed = round(time.perf_counter() - t0, 3)
     result["processing_time"] = elapsed
     result["rtf"] = round(elapsed / result["duration"], 4) if result["duration"] > 0 else 0
     logger.info(
@@ -450,23 +521,29 @@ async def openai_transcriptions(
     language: str = Form(default=None),
     response_format: str = Form(default="json"),
     timestamp_granularities: str = Form(default="word"),
+    itn: bool = Form(default=True),
     spk: bool = Form(default=False),
 ):
     """OpenAI Whisper 兼容转写接口（扩展支持 spk）。"""
     logger.info(
         f"[/v1/audio/transcriptions] recv filename={file.filename!r} "
-        f"model={model!r} language={language!r} fmt={response_format!r} spk={spk}"
+        f"model={model!r} language={language!r} fmt={response_format!r} itn={itn} spk={spk}"
     )
     content = await file.read()
-    # 性能优化：sf.read 走 IO 线程池
-    loop = asyncio.get_running_loop()
-    audio_data, sr = await loop.run_in_executor(
-        _io_thread_pool, lambda: sf.read(io.BytesIO(content))
-    )
-    use_ts = "word" in timestamp_granularities or "segment" in timestamp_granularities
+    # t0 从音频解码开始计，反映真实端到端延迟
     t0 = time.perf_counter()
+    # 使用 _load_audio_universal 解码，兼容 wav/flac/aac/mp3/mp4 等格式
+    loop = asyncio.get_running_loop()
+    try:
+        audio_data, sr = await loop.run_in_executor(
+            _io_thread_pool, lambda: _load_audio_universal(content)
+        )
+    except Exception as e:
+        logger.error(f"[/v1/audio/transcriptions] audio decode failed filename={file.filename!r}: {e}")
+        raise HTTPException(status_code=400, detail=f"音频解码失败: {e}")
+    use_ts = "word" in timestamp_granularities or "segment" in timestamp_granularities
     result = await _run_in_pool(
-        process_audio, audio_data, sr, language, None, True, spk, use_ts,
+        process_audio, audio_data, sr, language, None, itn, True, spk, use_ts,
     )
     elapsed = round(time.perf_counter() - t0, 3)
     logger.info(
@@ -497,6 +574,9 @@ async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     logger.info(f"[WS] connected client={client_id}")
     ws_t0 = time.perf_counter()
+    # WebSocket 接收裸 PCM 字节流，无容器格式，采样率由协议约定（默认 16kHz）。
+    # 若未来需要支持其他采样率，可通过 "SAMPLE_RATE:8000" 命令动态修改此变量。
+    ws_sample_rate: int = 16000
 
     vad = DynamicStreamingVAD(_vad_model)
     pcm_chunks: list = []            # 用 list 累积帧，延迟 concat
@@ -504,6 +584,7 @@ async def websocket_endpoint(websocket: WebSocket):
     locked_sentences: list = []
     language = None
     hotwords = None
+    use_itn = True
     use_spk = False
     is_active = False
     last_sent_count = 0              # 上次 send_json 时的句子数量
@@ -512,7 +593,7 @@ async def websocket_endpoint(websocket: WebSocket):
         return np.concatenate(pcm_chunks) if pcm_chunks else np.array([], dtype=np.float32)
 
     async def _async_generate(seg_audio: np.ndarray) -> dict:
-        gen_kw = {"max_new_tokens": int(os.environ.get("MAX_NEW_TOKENS", 150))}
+        gen_kw = {"max_new_tokens": int(os.environ.get("MAX_NEW_TOKENS", 150)), "itn": use_itn}
         if language:
             gen_kw["language"] = language
         if hotwords:
@@ -521,14 +602,19 @@ async def websocket_endpoint(websocket: WebSocket):
         return res[0]
 
     async def _run_spk(audio_buffer: np.ndarray):
-        """说话人聚类，线程池异步执行。"""
+        """说话人聚类，线程池异步执行。
+        audio_buffer 单位是采样点，locked_sentences 中 start/end 单位是毫秒。
+        采样率取自外层闭包 ws_sample_rate，与 PCM 接收路径保持一致。
+        """
         if not (_SPK_UTILS_AVAILABLE and _spk_model is not None):
             return
 
         def _worker():
+            # start/end 单位：毫秒 → 采样点，统一使用闭包中的 ws_sample_rate
+            ms_to_samples = ws_sample_rate / 1000
             vad_segs = [
                 [s["start"] / 1000, s["end"] / 1000,
-                 audio_buffer[int(s["start"] * 16): int(s["end"] * 16)]]
+                 audio_buffer[int(s["start"] * ms_to_samples): int(s["end"] * ms_to_samples)]]
                 for s in locked_sentences
             ]
             chunks = sv_chunk(vad_segs)
@@ -538,7 +624,7 @@ async def websocket_endpoint(websocket: WebSocket):
             with _spk_lock:
                 spk_res = _spk_model.generate(input=speech_list, cache={}, is_final=True)
             embs = torch.cat([r["spk_embedding"] for r in spk_res], dim=0)
-            # 每次新建 ClusterBackend，避免全局单例并发覆盖
+            # 每次新建 ClusterBackend，避免并发请求间状态互相覆盖
             cluster = ClusterBackend(merge_thr=0.78)
             labels = cluster(embs.cpu(), oracle_num=None)
             if not isinstance(labels, np.ndarray):
@@ -588,6 +674,10 @@ async def websocket_endpoint(websocket: WebSocket):
                     use_spk = cmd[4:].strip().lower() in ("true", "1", "on", "yes")
                     await websocket.send_json({"event": "spk_set", "spk": use_spk})
 
+                elif cmd.upper().startswith("ITN:"):
+                    use_itn = cmd[4:].strip().lower() in ("true", "1", "on", "yes", "")
+                    await websocket.send_json({"event": "itn_set", "itn": use_itn})
+
                 elif cmd.upper() == "STOP":
                     if is_active and pcm_chunks:
                         audio_buffer = _get_audio_buffer()
@@ -616,13 +706,14 @@ async def websocket_endpoint(websocket: WebSocket):
 
                         # 处理仍在说话中的部分
                         if vad.is_speaking:
-                            end_ms = int(len(audio_buffer) * 1000 / 16000)
+                            end_ms = int(len(audio_buffer) * 1000 / ws_sample_rate)
                             start_ms = (
                                 int(vad.current_speech_start)
                                 if hasattr(vad, "current_speech_start") and vad.current_speech_start
                                 else 0
                             )
-                            seg_audio = audio_buffer[int(start_ms * 16):]
+                            ms_to_samples = ws_sample_rate / 1000
+                            seg_audio = audio_buffer[int(start_ms * ms_to_samples):]
                             if len(seg_audio) > 8000:
                                 res = await _async_generate(seg_audio)
                                 if res["text"].strip():
@@ -634,7 +725,7 @@ async def websocket_endpoint(websocket: WebSocket):
                         if use_spk and locked_sentences:
                             await _run_spk(audio_buffer)
 
-                        dur_ms = int(len(audio_buffer) * 1000 / 16000)
+                        dur_ms = int(len(audio_buffer) * 1000 / ws_sample_rate)
                         elapsed_s = round(time.perf_counter() - ws_t0, 3)
                         logger.info(
                             f"[WS] STOP client={client_id} "
@@ -654,6 +745,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 pcm = np.frombuffer(message["bytes"], dtype=np.int16).astype(np.float32) / 32768.0
                 pcm_chunks.append(pcm)
                 _pcm_total_samples[0] += len(pcm)  # O(1) 计数，无需 concat
+                # 注：ws_sample_rate 默认 16000，与 VAD 模型要求一致
 
                 # vad.feed 移入线程池：它内部可能有 GPU 操作或较重 CPU 工作，
                 # 放入线程池可避免阻塞当前连接的事件循环。
@@ -692,7 +784,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     await websocket.send_json({
                         "sentences": locked_sentences,
                         "is_final": False,
-                        "duration_ms": int(_pcm_total_samples[0] * 1000 / 16000),
+                        "duration_ms": int(_pcm_total_samples[0] * 1000 / ws_sample_rate),
                     })
 
     except WebSocketDisconnect:
