@@ -53,6 +53,110 @@ def _resolve_ncpu(config, fallback=4):
     return max(value, 1)
 
 
+# The active BLAS limit, if any. Held for the life of the process rather than
+# scoped to a call -- see `_limit_blas_threads` for why.
+_blas_thread_limiter = None
+_blas_thread_limit = None
+
+
+def _current_blas_threads():
+    """Thread count currently configured for BLAS, or None if unreadable."""
+    try:
+        import threadpoolctl
+    except ImportError:
+        return None
+    counts = {
+        pool["num_threads"]
+        for pool in threadpoolctl.threadpool_info()
+        if pool["user_api"] == "blas"
+    }
+    return counts.pop() if len(counts) == 1 else None
+
+
+def _limit_blas_threads(ncpu):
+    """Apply `ncpu` to BLAS as well as to torch.
+
+    `ncpu` documents itself as the thread count for "CPU 内部操作并行性", but
+    it only ever reached `torch.set_num_threads`. The speaker-clustering path
+    does not run on torch at all: `scipy.linalg.eigh` on the affinity
+    Laplacian goes to BLAS, whose own default is one thread per core. So on a
+    many-core host the CPU is saturated by a library `ncpu` never touched.
+    Measured on a 64-core host with a 357-row Laplacian:
+
+        BLAS threads    wall      CPU
+        64              1.20s     68.9 core-seconds
+         4              0.05s      2.8 core-seconds
+         1              0.03s      1.8 core-seconds
+
+    At a few hundred rows the parallel driver spends its time synchronising
+    rather than computing, so bounding it is a latency win as well as a CPU
+    one.
+
+    The update follows `torch.set_num_threads`: the newest `ncpu` wins, and no
+    set is issued when BLAS already sits at that value. Both settings are
+    process-wide, so constructing a second `AutoModel` applies its `ncpu` to
+    any model already built in this process -- including ones without speaker
+    clustering. That is the same contract `torch.set_num_threads` already
+    has; the difference is only that `ncpu` used to leave BLAS untouched.
+
+    The limit is not released once applied. It is process-global, so a scoped
+    enter/exit pair per request could be interleaved by overlapping requests
+    and leave the setting unbalanced, and FunASR reaches BLAS only through
+    small one-shot operations. Doing nothing when threadpoolctl is missing
+    leaves BLAS at its own default rather than failing model construction.
+    """
+    global _blas_thread_limiter, _blas_thread_limit
+
+    current = _current_blas_threads()
+    if current is not None and current == ncpu:
+        return
+
+    # `threadpool_limits` records the OpenMP pools as well as the BLAS ones
+    # even when entered with `user_api="blas"`, and its `__exit__` restores
+    # every pool it captured. Dropping the previous limiter would therefore
+    # roll torch's thread count back to whatever it was when that limiter was
+    # created -- undoing the `torch.set_num_threads(ncpu)` that `build_model`
+    # has already performed. Save and restore it across the swap so replacing
+    # the BLAS limit cannot touch an OpenMP setting it does not own.
+    torch_threads = torch.get_num_threads()
+
+    if _blas_thread_limiter is not None:
+        _blas_thread_limiter.__exit__(None, None, None)
+        _blas_thread_limiter = None
+
+    try:
+        import threadpoolctl
+    except ImportError:
+        logging.info(
+            "threadpoolctl is not installed, so `ncpu` cannot be applied to "
+            "BLAS; speaker clustering may use one thread per core."
+        )
+        return
+
+    _blas_thread_limiter = threadpoolctl.threadpool_limits(
+        limits=ncpu, user_api="blas"
+    )
+    _blas_thread_limiter.__enter__()
+    _blas_thread_limit = ncpu
+
+    if torch.get_num_threads() != torch_threads:
+        torch.set_num_threads(torch_threads)
+
+    # BLAS pools are only visible to threadpoolctl once a library backed by
+    # them has been loaded. funasr imports such a library at package import,
+    # so they are present by the time a model is built -- but confirm rather
+    # than assume, because a dropped limit here would silently restore the
+    # CPU saturation this is meant to prevent.
+    applied = _current_blas_threads()
+    if applied is not None and applied != ncpu:
+        logging.warning(
+            "ncpu=%s could not be applied to BLAS (it reports %s); "
+            "speaker clustering may use more threads than requested.",
+            ncpu,
+            applied,
+        )
+
+
 def _join_vad_texts(texts):
     """Remove rich tags and join VAD text without adding spaces between Chinese chunks."""
     cleaned = [re.sub(r"<\|[^|]*\|>", "", text).strip() for text in texts]
@@ -337,15 +441,19 @@ def _format_unregistered_component_error(component_type, component_name, registr
     )
 
 
+# Speaker dependencies are optional for ASR-only use.
+_speaker_import_error = None
 try:
     from funasr.models.campplus.utils import sv_chunk, postprocess, distribute_spk
     from funasr.models.campplus.cluster_backend import ClusterBackend
-except:
-    pass
+except Exception as error:
+    _speaker_import_error = error
 
 
-def prepare_data_iterator(data_in, input_len=None, data_type=None, key=None):
-    """ """
+def prepare_data_iterator(
+    data_in, input_len=None, data_type=None, key=None, input_format="auto"
+):
+    """Prepare inputs, optionally interpreting audio bytes as explicit PCM16."""
     data_list = []
     key_list = []
     filelist = [".scp", ".txt", ".json", ".jsonl", ".text"]
@@ -363,6 +471,8 @@ def prepare_data_iterator(data_in, input_len=None, data_type=None, key=None):
         if file_extension in filelist:  # filelist: wav.scp, file.jsonl;text.txt;
             with open(data_in, encoding="utf-8") as fin:
                 for line in fin:
+                    if not line.strip():
+                        continue
                     key = "rand_key_" + "".join(random.choice(chars) for _ in range(13))
                     if data_in.endswith(".jsonl"):  # file.jsonl: json.dumps({"source": data})
                         lines = json.loads(line.strip())
@@ -386,7 +496,7 @@ def prepare_data_iterator(data_in, input_len=None, data_type=None, key=None):
             data_list_tmp = []
             for data_in_i, data_type_i in zip(data_in, data_type):
                 key_list, data_list_i = prepare_data_iterator(
-                    data_in=data_in_i, data_type=data_type_i
+                    data_in=data_in_i, data_type=data_type_i, input_format=input_format
                 )
                 data_list_tmp.append(data_list_i)
             data_list = []
@@ -395,18 +505,25 @@ def prepare_data_iterator(data_in, input_len=None, data_type=None, key=None):
         else:
             # [audio sample point, fbank, text]
             data_list = data_in
+            if input_format != "auto":
+                data_list = [
+                    load_bytes(item, input_format=input_format)
+                    if isinstance(item, bytes) else item
+                    for item in data_in
+                ]
             key_list = []
+            has_explicit_key = key is not None
             for data_i in data_in:
                 if isinstance(data_i, str) and os.path.exists(data_i):
                     key = misc.extract_filename_without_extension(data_i)
                 else:
-                    if key is None:
+                    if not has_explicit_key:
                         key = "rand_key_" + "".join(random.choice(chars) for _ in range(13))
                 key_list.append(key)
 
     else:  # raw text; audio sample point, fbank; bytes
         if isinstance(data_in, bytes):  # audio bytes
-            data_in = load_bytes(data_in)
+            data_in = load_bytes(data_in, input_format=input_format)
         if key is None:
             key = "rand_key_" + "".join(random.choice(chars) for _ in range(13))
         data_list = [data_in]
@@ -423,15 +540,21 @@ class AutoModel:
         Args:
             model (str): Model name (hub alias or full ID) or local path.
             device (str): Device for inference. "cuda:0", "cpu", "mps", "npu:0".
-                Falls back to CPU if specified device is unavailable.
+                Logs a warning and falls back to CPU if unavailable (default: "cuda").
+                Explicit CPU use or ngpu=0 does not emit a fallback warning.
             vad_model (str, optional): VAD model for long audio segmentation.
                 Enables processing of any-length audio.
-            vad_kwargs (dict, optional): VAD config, e.g. {"max_single_segment_time": 60000}.
+            vad_kwargs (dict, optional): VAD config, e.g. {"device": "cpu"}.
+                Explicit device overrides the ASR device; otherwise inherits its resolved device.
             punc_model (str, optional): Punctuation restoration model.
                 Not needed for Fun-ASR-Nano/SenseVoice/Qwen3-ASR (they output punctuation natively).
+            punc_kwargs (dict, optional): Punctuation config; device follows the same rules as vad_kwargs.
+            spk_kwargs (dict, optional): Speaker config; device follows the same rules as vad_kwargs.
             spk_model (str, optional): Speaker model for diarization ("cam++" or full model ID).
                 Requires vad_model. For Qwen3-ASR, also requires forced_aligner.
             spk_mode (str, optional): Speaker diarization mode. "punc_segment" (default) or "vad_segment".
+            max_num_spks (int, optional): Construction-time cap on automatic speaker counting
+                (default: 15). An explicit preset_spk_num takes precedence.
             hub (str): Model hub. "ms" (ModelScope, default) or "hf" (HuggingFace).
             ncpu (int): CPU threads (default: 4).
             disable_update (bool): Skip version check on startup.
@@ -458,6 +581,10 @@ class AutoModel:
         log_level = getattr(logging, kwargs.get("log_level", "INFO").upper())
         logging.basicConfig(level=log_level)
 
+        # Defaults and model construction must not mutate caller-owned submodel configs.
+        for name in ("vad_kwargs", "punc_kwargs", "spk_kwargs"):
+            kwargs[name] = copy.deepcopy(kwargs.get(name) or {})
+
         model, kwargs = self.build_model(**kwargs)
 
         # if vad_model is not None, build vad model else None
@@ -467,7 +594,7 @@ class AutoModel:
             logging.info("Building VAD model.")
             vad_kwargs["model"] = vad_model
             vad_kwargs["model_revision"] = kwargs.get("vad_model_revision", "master")
-            vad_kwargs["device"] = kwargs["device"]
+            vad_kwargs.setdefault("device", kwargs["device"])
             vad_kwargs.setdefault("ncpu", kwargs.get("ncpu", 4))
             if "hub" in kwargs:
                 vad_kwargs.setdefault("hub", kwargs["hub"])
@@ -480,7 +607,7 @@ class AutoModel:
             logging.info("Building punc model.")
             punc_kwargs["model"] = punc_model
             punc_kwargs["model_revision"] = kwargs.get("punc_model_revision", "master")
-            punc_kwargs["device"] = kwargs["device"]
+            punc_kwargs.setdefault("device", kwargs["device"])
             punc_kwargs.setdefault("ncpu", kwargs.get("ncpu", 4))
             if "hub" in kwargs:
                 punc_kwargs.setdefault("hub", kwargs["hub"])
@@ -492,16 +619,26 @@ class AutoModel:
         cb_kwargs = (
             {} if spk_kwargs.get("cb_kwargs", {}) is None else spk_kwargs.get("cb_kwargs", {})
         )
+        if "max_num_spks" in spk_kwargs or "max_num_spks" in cb_kwargs:
+            raise TypeError("max_num_spks must be passed as a top-level AutoModel argument")
         if spk_model is not None:
+            if _speaker_import_error is not None:
+                raise ImportError(
+                    "Speaker diarization with `spk_model` is unavailable because its dependencies "
+                    "could not be imported. Install or repair the speaker dependencies reported "
+                    "in the chained exception."
+                ) from _speaker_import_error
             logging.info("Building SPK model.")
             spk_kwargs["model"] = spk_model
             spk_kwargs["model_revision"] = kwargs.get("spk_model_revision", "master")
-            spk_kwargs["device"] = kwargs["device"]
+            spk_kwargs.setdefault("device", kwargs["device"])
             spk_kwargs.setdefault("ncpu", kwargs.get("ncpu", 4))
             if "hub" in kwargs:
                 spk_kwargs.setdefault("hub", kwargs["hub"])
             spk_model, spk_kwargs = self.build_model(**spk_kwargs)
-            self.cb_model = ClusterBackend(**cb_kwargs).to(kwargs["device"])
+            self.cb_model = ClusterBackend(
+                max_num_spks=kwargs.get("max_num_spks", 15), **cb_kwargs
+            ).to(kwargs["device"])
             spk_mode = kwargs.get("spk_mode", "punc_segment")
             if spk_mode not in ["default", "vad_segment", "punc_segment"]:
                 logging.error("spk_mode should be one of default, vad_segment and punc_segment.")
@@ -536,6 +673,10 @@ class AutoModel:
                 kwargs contains the resolved configuration.
         """
         assert "model" in kwargs
+        if kwargs["model"] == "Qwen-Audio-Jev":
+            if any(kwargs.get(name) for name in ("vad_model", "punc_model", "spk_model")):
+                raise ValueError("Qwen-Audio-Jev returns decisions and cannot use ASR postprocessors")
+            kwargs.setdefault("model_conf", {})
         # Silero VAD is loaded by its optional Python package rather than a
         # FunASR model repository. Supplying model_conf keeps it on the normal
         # AutoModel construction path while bypassing hub config resolution.
@@ -562,6 +703,17 @@ class AutoModel:
             or (device.startswith("npu") and not is_npu_available())
             or kwargs.get("ngpu", 1) == 0
         ):
+            if kwargs.get("ngpu", 1) != 0:
+                if kwargs["model"] == "Qwen-Audio-Jev":
+                    raise ValueError(f"Requested device {device!r} is unavailable; "
+                                     "select device='cpu' explicitly for Jev-Tiny")
+                logging.warning(
+                    "AutoModel: requested device '%s' is unavailable for model '%s'; "
+                    "falling back to CPU. Check your PyTorch build and accelerator "
+                    "availability, or set device='cpu' to use CPU explicitly.",
+                    device,
+                    kwargs["model"],
+                )
             device = "cpu"
             kwargs["batch_size"] = 1
         kwargs["device"] = device
@@ -570,6 +722,7 @@ class AutoModel:
         kwargs["ncpu"] = ncpu
         if torch.get_num_threads() != ncpu:
             torch.set_num_threads(ncpu)
+        _limit_blas_threads(ncpu)
 
         # build tokenizer
         tokenizer = kwargs.get("tokenizer", None)
@@ -688,7 +841,7 @@ class AutoModel:
                 **cfg: Configuration overrides.
             """
         kwargs = self.kwargs
-        deep_update(kwargs, cfg)
+        self._merge_runtime_config(kwargs, cfg)
         res = self.model(*args, kwargs)
         return res
 
@@ -709,7 +862,12 @@ class AutoModel:
             input_len (tensor, optional): Length of each input sample.
             progress_callback (callable, optional): fn(current, total) called during processing.
             **cfg: Runtime parameters:
+                - device: Placement is selected at construction. Runtime device overrides
+                  are ignored; create another AutoModel to use a different device.
                 - cache (dict): State cache for streaming mode. Pass {} for first call.
+                - input_format (str): "auto" (default) or "pcm_s16le" to bypass
+                  container detection for mono little-endian PCM16 byte inputs.
+                  Use fs for the source sample rate.
                 - hotword (str/list): Keywords to boost recognition accuracy.
                 - postprocess_hotwords (str/list/dict): Text-level hotword correction after
                   decoding. Unlike model-level ``hotword``, this runs on the final text.
@@ -721,7 +879,9 @@ class AutoModel:
                 - batch_size_s (int): Dynamic batch total duration in seconds.
                 - is_final (bool): Last chunk flag for streaming mode.
                 - return_spk_res (bool): Return speaker diarization results.
-                - sentence_timestamp (bool): Return sentence-level timestamps.
+                - sentence_timestamp (bool or "vad"): Return sentence timestamps.
+                  Use "vad" without a punctuation model to retain VAD segments
+                  even when the recognizer also supplies token timestamps.
                 - use_itn (bool): Apply inverse text normalization (SenseVoice).
 
         Returns:
@@ -737,7 +897,6 @@ class AutoModel:
                 input, input_len=input_len, progress_callback=progress_callback, **cfg
             )
             if self.punc_model is not None:
-                deep_update(self.punc_kwargs, cfg)
                 for result in results:
                     punc_res = self.inference(
                         result["text"], model=self.punc_model, kwargs=self.punc_kwargs, **cfg
@@ -785,16 +944,32 @@ class AutoModel:
         kwargs = self.kwargs if kwargs is None else kwargs
         if "cache" in kwargs:
             kwargs.pop("cache")
-        deep_update(kwargs, cfg)
+        self._merge_runtime_config(kwargs, cfg)
         model = self.model if model is None else model
 
         batch_size = kwargs.get("batch_size", 1)
         # if kwargs.get("device", "cpu") == "cpu":
         #     batch_size = 1
 
-        key_list, data_list = prepare_data_iterator(
-            input, input_len=input_len, data_type=kwargs.get("data_type", None), key=key
-        )
+        if kwargs.get("model") == "Qwen-Audio-Jev":
+            if isinstance(batch_size, bool) or not isinstance(batch_size, (int, np.integer)) or batch_size <= 0:
+                raise ValueError("batch_size must be a positive integer")
+            batch_size = int(batch_size)
+            requests = input if isinstance(input, (list, tuple)) else [input]
+            if not requests or not all(isinstance(item, dict) for item in requests):
+                raise ValueError("Pass a Jev decision request dictionary or a nonempty list of dictionaries")
+            if key is None:
+                key_list, data_list = prepare_data_iterator(requests)
+            else:
+                keys = key if isinstance(key, (list, tuple)) else [key] * len(requests)
+                if len(keys) != len(requests) or not all(isinstance(k, str) and k for k in keys):
+                    raise ValueError("Expected a nonempty string key for each Jev request")
+                key_list, data_list = list(keys), requests
+        else:
+            key_list, data_list = prepare_data_iterator(
+                input, input_len=input_len, data_type=kwargs.get("data_type", None), key=key,
+                input_format=kwargs.get("input_format", "auto"),
+            )
 
         speed_stats = {}
         asr_result_list = []
@@ -832,7 +1007,9 @@ class AutoModel:
             speed_stats["extract_feat"] = meta_data.get("extract_feat", 0.0)
             speed_stats["forward"] = f"{time_escape:0.3f}"
             speed_stats["batch_size"] = f"{len(results)}"
-            speed_stats["rtf"] = f"{(time_escape) / batch_data_time:0.3f}"
+            # Input shorter than one feature frame reports zero speech time.
+            rtf = time_escape / batch_data_time if batch_data_time else float("nan")
+            speed_stats["rtf"] = f"{rtf:0.3f}"
             description = f"{speed_stats}, "
             if pbar:
                 pbar.update(end_idx - beg_idx)
@@ -847,7 +1024,8 @@ class AutoModel:
 
         if pbar:
             # pbar.update(1)
-            pbar.set_description(f"rtf_avg: {time_escape_total/time_speech_total:0.3f}")
+            rtf_avg = time_escape_total / time_speech_total if time_speech_total else float("nan")
+            pbar.set_description(f"rtf_avg: {rtf_avg:0.3f}")
 
         device = next(model.parameters()).device
         if device.type == "cuda":
@@ -879,31 +1057,38 @@ class AutoModel:
             cfg["return_time_stamps"] = True
         kwargs = self.kwargs
         # step.1: compute the vad model
-        deep_update(self.vad_kwargs, cfg)
         beg_vad = time.time()
+        vad_cfg = {
+            "input_format": kwargs.get("input_format", "auto"),
+            "fs": kwargs.get("fs", 16000),
+            **cfg,
+        }
         res = self.inference(
-            input, input_len=input_len, model=self.vad_model, kwargs=self.vad_kwargs, **cfg
+            input, input_len=input_len, model=self.vad_model, kwargs=self.vad_kwargs, **vad_cfg
         )
         end_vad = time.time()
 
         #  FIX(gcf): concat the vad clips for sense vocie model for better aed
         if cfg.get("merge_vad", False):
+            # Call options are merged into kwargs only after this point.
+            merge_length_s = cfg.get("merge_length_s", kwargs.get("merge_length_s", 15))
             for i in range(len(res)):
-                res[i]["value"] = merge_vad(
-                    res[i]["value"], kwargs.get("merge_length_s", 15) * 1000
-                )
+                res[i]["value"] = merge_vad(res[i]["value"], merge_length_s * 1000)
 
         # step.2 compute asr model
         model = self.model
-        deep_update(kwargs, cfg)
+        self._merge_runtime_config(kwargs, cfg)
         batch_size = max(int(kwargs.get("batch_size_s", 300)) * 1000, 1)
         batch_size_threshold_ms = int(kwargs.get("batch_size_threshold_s", 60)) * 1000
         kwargs["batch_size"] = batch_size
 
         key_list, data_list = prepare_data_iterator(
-            input, input_len=input_len, data_type=kwargs.get("data_type", None)
+            input, input_len=input_len, data_type=kwargs.get("data_type", None),
+            input_format=kwargs.get("input_format", "auto"),
         )
         results_ret_list = []
+        # ASR updates kwargs with the resampled rate; retain the original for each input.
+        input_fs = kwargs.get("fs", 16000)
         time_speech_total_all_samples = 1e-6
 
         beg_total = time.time()
@@ -917,7 +1102,7 @@ class AutoModel:
             vadsegments = res[i]["value"]
             input_i = data_list[i]
             fs = kwargs["frontend"].fs if hasattr(kwargs["frontend"], "fs") else 16000
-            speech = load_audio_text_image_video(input_i, fs=fs, audio_fs=kwargs.get("fs", 16000))
+            speech = load_audio_text_image_video(input_i, fs=fs, audio_fs=input_fs)
             speech_lengths = len(speech)
             n = len(vadsegments)
             data_with_index = [(vadsegments[i], i) for i in range(n)]
@@ -937,7 +1122,7 @@ class AutoModel:
 
             beg_idx = 0
             beg_asr_total = time.time()
-            time_speech_total_per_sample = speech_lengths / 16000
+            time_speech_total_per_sample = speech_lengths / fs
             time_speech_total_all_samples += time_speech_total_per_sample
 
             # pbar_sample = tqdm(colour="blue", total=n, dynamic_ncols=True)
@@ -960,10 +1145,10 @@ class AutoModel:
                     continue
 
                 speech_j, speech_lengths_j = slice_padding_audio_samples(
-                    speech, speech_lengths, sorted_data[beg_idx:end_idx]
+                    speech, speech_lengths, sorted_data[beg_idx:end_idx], sample_rate=fs
                 )
                 results = self.inference(
-                    speech_j, input_len=None, model=model, kwargs=kwargs, **cfg
+                    speech_j, input_len=None, model=model, kwargs=kwargs, **{**cfg, "fs": fs}
                 )
                 if self.spk_model is not None:
                     # compose vad segments: [[start_time_sec, end_time_sec, speech], [...]]
@@ -975,11 +1160,15 @@ class AutoModel:
                                 np.array(speech_j[_b]),
                             ]
                         ]
-                        segments = sv_chunk(vad_segments)
+                        segments = sv_chunk(vad_segments, fs=fs)
                         all_segments.extend(segments)
                         speech_b = [i[2] for i in segments]
                         spk_res = self.inference(
-                            speech_b, input_len=None, model=self.spk_model, kwargs=kwargs, **cfg
+                            speech_b,
+                            input_len=None,
+                            model=self.spk_model,
+                            kwargs=self.spk_kwargs,
+                            **{**cfg, "fs": fs},
                         )
                         spk_embs = torch.cat([r["spk_embedding"] for r in spk_res], dim=0)
                         results[_b]["spk_embedding"] = spk_embs
@@ -1011,7 +1200,11 @@ class AutoModel:
             # TODO: rewrite for clean code
             for j in range(n):
                 for k, v in restored_data[j].items():
-                    if k.startswith("timestamp"):
+                    if k.startswith("timestamp") or k == "ctc_timestamps":
+                        if k in ("timestamps", "ctc_timestamps"):
+                            # Nano reports both alignments in seconds. A shared
+                            # token must receive the VAD offset only once.
+                            restored_data[j][k] = [copy.copy(t) for t in v]
                         if k not in result:
                             result[k] = []
                         for t in restored_data[j][k]:
@@ -1054,6 +1247,19 @@ class AutoModel:
             return_raw_text = kwargs.get("return_raw_text", False)
             aligned_words = result.get("words")
             aligned_timestamps = result.get("timestamp")
+            # A text-only VAD chunk contributes no entries to the merged timing
+            # list. Even equal punctuation and timestamp counts can then put
+            # words (and speakers) in the wrong chunk. Ignore tag-only chunks.
+            partial_timing = (
+                isinstance(aligned_timestamps, list)
+                and bool(aligned_timestamps)
+                and "timestamps" not in result
+                and any(
+                    len(item.get("timestamp", [])) == 0
+                    and _join_vad_texts([item.get("text", "")])
+                    for item in restored_data
+                )
+            )
             aligned_word_text = None
             if (
                 isinstance(aligned_words, list)
@@ -1070,7 +1276,6 @@ class AutoModel:
             punc_res = None
             punc_array = None
             if self.punc_model is not None and "timestamps" not in result:
-                deep_update(self.punc_kwargs, cfg)
                 raw_text = copy.copy(result["text"])
                 punc_input_text = _join_vad_texts(
                     item.get("text", "") for item in restored_data
@@ -1091,10 +1296,14 @@ class AutoModel:
                     )
                 result["text"] = punctuated_surface or punc_res[0]["text"]
 
-            timestamp_text = punc_input_text
+            # Timestamp units need VAD boundary spaces; punctuation surface text does not.
+            timestamp_text = (
+                re.sub(r"<\|[^|]*\|>", "", raw_text).strip()
+                if raw_text is not None else None
+            )
             sentence_timestamps = result.get("timestamp", [])
             punc_alignment_failed = False
-            if punc_res is not None:
+            if punc_res is not None and not partial_timing:
                 try:
                     punc_length = len(punc_array)
                 except TypeError:
@@ -1116,7 +1325,7 @@ class AutoModel:
                     punc_array = None
                     punc_alignment_failed = True
             surface_sentence_list = None
-            if aligned_word_text is not None and punc_array is not None:
+            if not partial_timing and aligned_word_text is not None and punc_array is not None:
                 surface_sentence_list = _timestamp_sentences_from_surface(
                     punc_input_text,
                     sentence_timestamps,
@@ -1125,13 +1334,19 @@ class AutoModel:
                     return_raw_text=return_raw_text,
                 )
 
+            use_vad_sentences = (
+                self.punc_model is None and kwargs.get("sentence_timestamp") == "vad"
+            )
             # speaker embedding cluster after resorted
             if self.spk_model is not None and kwargs.get("return_spk_res", True):
-                if raw_text is None and self.spk_mode == "punc_segment":
-                    logging.warning("punc_model is missing, falling back to vad_segment mode for speaker diarization.")
-                    self.spk_mode = "vad_segment"
-                elif raw_text is None:
-                    logging.error("Missing punc_model, which is required by spk_model.")
+                if partial_timing and self.spk_mode == "punc_segment":
+                    use_vad_sentences = True
+                if raw_text is None and not use_vad_sentences:
+                    if self.spk_mode == "punc_segment":
+                        logging.warning("punc_model is missing, falling back to vad_segment mode for speaker diarization.")
+                        self.spk_mode = "vad_segment"
+                    elif self.spk_mode != "vad_segment":
+                        logging.error("Missing punc_model, which is required by spk_model.")
                 all_segments = sorted(all_segments, key=lambda x: x[0])
                 spk_embedding = result["spk_embedding"]
                 labels = self.cb_model(
@@ -1150,10 +1365,15 @@ class AutoModel:
                     result["spk_embedding_center"] = spk_center
                 else:
                     sv_output = postprocess(all_segments, None, labels, spk_embedding_np)
-                if self.spk_mode == "punc_segment" and "timestamp" not in result and "timestamps" not in result:
+                if (
+                    not use_vad_sentences and self.spk_mode == "punc_segment"
+                    and "timestamp" not in result and "timestamps" not in result
+                ):
                     logging.warning("No timestamps in ASR result (e.g. SenseVoice), falling back to vad_segment mode for speaker diarization.")
                     self.spk_mode = "vad_segment"
-                if self.spk_mode == "vad_segment":  # recover sentence_list
+                if use_vad_sentences:
+                    sentence_list = _vad_segment_sentences(restored_data, vadsegments)
+                elif self.spk_mode == "vad_segment":  # recover sentence_list
                     sentence_list = []
                     for rest, vadsegment in zip(restored_data, vadsegments):
                         if "timestamp" in rest:
@@ -1164,7 +1384,7 @@ class AutoModel:
                                 for t in rest["timestamps"]
                             ]
                         else:
-                            logging.error("No timestamp found in ASR result. Speaker diarization relies on timestamps.")
+                            # This mode assigns speakers using VAD boundaries.
                             ts = []
                         sentence_list.append(
                             {
@@ -1208,7 +1428,9 @@ class AutoModel:
             elif kwargs.get("sentence_timestamp", False):
                 if not len(result["text"].strip()):
                     sentence_list = []
-                elif self.punc_model is None and punc_res is None and not sentence_timestamps:
+                elif partial_timing or use_vad_sentences or (
+                    self.punc_model is None and punc_res is None and not sentence_timestamps
+                ):
                     sentence_list = _vad_segment_sentences(restored_data, vadsegments)
                 elif punc_res is None:
                     logging.warning(
@@ -1311,7 +1533,8 @@ class AutoModel:
         type = kwargs.get("type", "onnx")
 
         key_list, data_list = prepare_data_iterator(
-            input, input_len=None, data_type=kwargs.get("data_type", None), key=None
+            input, input_len=None, data_type=kwargs.get("data_type", None), key=None,
+            input_format=kwargs.get("input_format", "auto"),
         )
 
         with torch.no_grad():
@@ -1321,6 +1544,14 @@ class AutoModel:
             export_dir = export_utils.export(model=model, data_in=data_list, **kwargs)
 
         return export_dir
+
+    @staticmethod
+    def _merge_runtime_config(kwargs, cfg):
+        """Merge inference options without changing an already-loaded model's placement."""
+        # A runtime device string does not move weights. Keep the resolved device,
+        # including unavailable-device fallback, for feature creation and transfer.
+        runtime_cfg = {key: value for key, value in cfg.items() if key != "device"}
+        deep_update(kwargs, runtime_cfg)
 
     def _store_base_configs(self):
         """Snapshot base kwargs for all submodules to allow reset before inference."""

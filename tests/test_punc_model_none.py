@@ -22,6 +22,7 @@ class TestPuncModelNone(unittest.TestCase):
             punc_model.punc_list = ["<unk>", "_", "，", "。", "？", "、"]
         am.punc_kwargs = {}
         am.spk_model = spk_model
+        am.spk_kwargs = {}
         am.cb_model = None
         am.spk_mode = spk_mode
         am.vad_kwargs = {}
@@ -86,6 +87,27 @@ class TestPuncModelNone(unittest.TestCase):
         self.assertEqual(len(results), 1)
         # sentence_info should be empty list since punc_res is unavailable
         self.assertEqual(results[0].get("sentence_info"), [])
+
+    @patch("funasr.auto.auto_model.slice_padding_audio_samples")
+    @patch("funasr.auto.auto_model.load_audio_text_image_video")
+    @patch("funasr.auto.auto_model.prepare_data_iterator")
+    def test_vad_sentences_keep_local_surfaces_and_apply_offsets_once(
+        self, mock_prep, mock_load, mock_slice
+    ):
+        am = self._make_auto_model()
+        self._setup_mocks(am, mock_slice, mock_load, mock_prep)
+        am.inference = MagicMock(side_effect=[
+            [{"key": "test_utt", "value": [[120, 800], [1050, 1900]]}],
+            [{"text": "<|ko|>하위", "timestamp": [[0, 100], [120, 280]], "words": ["하", "위"]}],
+            [{"text": "<|ko|>문화를", "timestamp": [[50, 300]], "words": ["문화를"]}],
+        ])
+
+        result = am.inference_with_vad("dummy_input", sentence_timestamp="vad")[0]
+        sentences = result["sentence_info"]
+        self.assertEqual([s["text"] for s in sentences], ["하위", "문화를"])
+        self.assertEqual([s["timestamp"] for s in sentences],
+                         [[[120, 220], [240, 400]], [[1100, 1350]]])
+        self.assertEqual(result["words"], ["하", "위", "문화를"])
 
     @patch("funasr.auto.auto_model.slice_padding_audio_samples")
     @patch("funasr.auto.auto_model.load_audio_text_image_video")
@@ -499,6 +521,33 @@ class TestPuncModelNone(unittest.TestCase):
     @patch("funasr.auto.auto_model.slice_padding_audio_samples")
     @patch("funasr.auto.auto_model.load_audio_text_image_video")
     @patch("funasr.auto.auto_model.prepare_data_iterator")
+    def test_vad_sentences_with_speakers_do_not_change_speaker_mode(
+        self, mock_prep, mock_load, mock_slice, mock_sv_chunk, mock_postprocess,
+        mock_distribute_spk,
+    ):
+        am = self._make_auto_model(spk_model=MagicMock(), spk_mode="punc_segment")
+        self._setup_mocks(am, mock_slice, mock_load, mock_prep)
+        am.cb_model = MagicMock(return_value=np.array([0]))
+        am.inference = MagicMock(side_effect=[
+            [{"key": "test_utt", "value": [[100, 850]]}],
+            [{"text": "<|ko|>문화를", "timestamp": [[50, 300]]}],
+            [{"spk_embedding": torch.tensor([[1.0, 0.0]])}],
+        ])
+        mock_sv_chunk.return_value = [[0.1, 0.85, np.zeros(12000, dtype=np.float32)]]
+        mock_postprocess.return_value = [{"start": 0.1, "end": 0.85, "spk": 0}]
+
+        result = am.inference_with_vad("dummy_input", sentence_timestamp="vad")[0]
+        self.assertEqual(am.spk_mode, "punc_segment")
+        self.assertEqual(result["sentence_info"][0]["text"], "문화를")
+        self.assertEqual(result["sentence_info"][0]["timestamp"], [[150, 400]])
+        mock_distribute_spk.assert_called_once_with(result["sentence_info"], mock_postprocess.return_value)
+
+    @patch("funasr.auto.auto_model.distribute_spk")
+    @patch("funasr.auto.auto_model.postprocess")
+    @patch("funasr.auto.auto_model.sv_chunk")
+    @patch("funasr.auto.auto_model.slice_padding_audio_samples")
+    @patch("funasr.auto.auto_model.load_audio_text_image_video")
+    @patch("funasr.auto.auto_model.prepare_data_iterator")
     def test_no_timestamp_speaker_fallback_keeps_sentence_and_adds_text(
         self,
         mock_prep,
@@ -648,8 +697,35 @@ class TestPuncModelNone(unittest.TestCase):
     @patch("funasr.auto.auto_model.slice_padding_audio_samples")
     @patch("funasr.auto.auto_model.load_audio_text_image_video")
     @patch("funasr.auto.auto_model.prepare_data_iterator")
+    def test_sentence_timestamp_keeps_unpunctuated_tail_without_asr_words(
+        self, mock_prep, mock_load, mock_slice
+    ):
+        am = self._make_auto_model(punc_model=MagicMock())
+        results_seq = [
+            [{"key": "test_utt", "value": [[0, 300]]}],
+            [{"text": "hello world", "timestamp": [[0, 100], [100, 300]]}],
+            [{"text": "hello world", "punc_array": [1, 1]}],
+        ]
+        am.inference = MagicMock(side_effect=lambda *args, **kwargs: results_seq.pop(0))
+        mock_prep.return_value = (["test_utt"], [np.zeros(4800, dtype=np.float32)])
+        mock_load.return_value = np.zeros(4800, dtype=np.float32)
+        mock_slice.return_value = ([np.zeros(4800, dtype=np.float32)], [4800])
+
+        result = am.inference_with_vad(
+            "dummy_input", sentence_timestamp=True, en_post_proc=True
+        )
+
+        self.assertEqual(
+            [item["text"].strip() for item in result[0]["sentence_info"]],
+            ["hello world"],
+        )
+        self.assertEqual(result[0]["sentence_info"][0]["timestamp"], [[0, 100], [100, 300]])
+
+    @patch("funasr.auto.auto_model.slice_padding_audio_samples")
+    @patch("funasr.auto.auto_model.load_audio_text_image_video")
+    @patch("funasr.auto.auto_model.prepare_data_iterator")
     def test_sentence_timestamp_handles_unsized_punc_array(self, mock_prep, mock_load, mock_slice):
-        """Malformed punctuation metadata must use the legacy no-punctuation fallback."""
+        """Malformed punctuation metadata must use normalized sentence output."""
         am = self._make_auto_model(punc_model=MagicMock())
         results_seq = [
             [{"key": "test_utt", "value": [[0, 1000]]}],
@@ -669,8 +745,193 @@ class TestPuncModelNone(unittest.TestCase):
 
         results = am.inference_with_vad("dummy_input", sentence_timestamp=True)
 
-        self.assertEqual(results[0]["sentence_info"][0]["text"], ["你", "好"])
+        sentence = results[0]["sentence_info"][0]
+        self.assertEqual(sentence["text"], "你好")
+        self.assertEqual(sentence["timestamp"], [[0, 500], [500, 1000]])
 
+    def _partial_vad_result(
+        self, first_text, *, punctuation, speaker=False, mode="punc_segment"
+    ):
+        am = self._make_auto_model(
+            punc_model=MagicMock() if punctuation else None,
+            spk_model=MagicMock() if speaker else None,
+            spk_mode=mode,
+        )
+        am.cb_model = MagicMock(return_value=np.array([0, 1]))
+        chunks = iter([
+            {"text": first_text},
+            {"text": "<|en|>B2", "words": ["B", "2"], "timestamp": [[50, 150], [150, 350]]},
+        ])
+
+        def infer(data, input_len=None, model=None, kwargs=None, **cfg):
+            if model is am.vad_model:
+                # Both turns exceed the speaker smoother's 700 ms threshold.
+                return [{"key": "mixed", "value": [[100, 900], [1100, 2000]]}]
+            if model is am.model:
+                return [next(chunks)]
+            if model is am.spk_model:
+                return [{"spk_embedding": torch.ones(1, 4)} for _ in data]
+            if model is am.punc_model:
+                if data == "B2":
+                    return [{"text": "B2.", "punc_array": [3]}]
+                self.assertEqual(data, "go B2")
+                # Two punctuation tokens happen to match the number of timed pieces.
+                return [{"text": "go, B2.", "punc_array": [2, 3]}]
+            self.fail("Unexpected model")
+
+        am.inference = infer
+        result = am.inference_with_vad(
+            np.zeros(32000, dtype=np.float32), sentence_timestamp=True
+        )[0]
+        self.assertEqual(am.spk_mode, mode)
+        return result
+
+    def test_partial_vad_timing_does_not_move_words_to_another_segment(self):
+        for punctuation, speaker in [(True, False), (True, True), (False, False), (False, True)]:
+            with self.subTest(punctuation=punctuation, speaker=speaker):
+                result = self._partial_vad_result(
+                    "<|en|>go", punctuation=punctuation, speaker=speaker
+                )
+                if punctuation:
+                    self.assertEqual(result["text"], "go, B2.")
+                self.assertEqual(result["words"], ["B", "2"])
+                self.assertEqual(result["timestamp"], [[1150, 1250], [1250, 1450]])
+                sentences = result["sentence_info"]
+                self.assertEqual(
+                    [(s["start"], s["end"]) for s in sentences], [(100, 900), (1150, 1450)]
+                )
+                self.assertEqual([s["text"] for s in sentences], ["go", "B2"])
+                self.assertEqual(
+                    [s["timestamp"] for s in sentences], [[], [[1150, 1250], [1250, 1450]]]
+                )
+                if speaker:
+                    self.assertEqual([s["spk"] for s in sentences], [0, 1])
+
+    def test_tag_only_segment_does_not_disable_punctuation_timing(self):
+        result = self._partial_vad_result("<|en|><|Noise|>", punctuation=True)
+        self.assertEqual([s["text"] for s in result["sentence_info"]], ["B2."])
+
+    @patch("funasr.auto.auto_model.logging.error")
+    def test_explicit_speaker_vad_mode_keeps_full_intervals_and_tags(self, error):
+        for punctuation in (True, False):
+            with self.subTest(punctuation=punctuation):
+                result = self._partial_vad_result(
+                    "<|en|>go", punctuation=punctuation, speaker=True, mode="vad_segment"
+                )
+                error.assert_not_called()
+                sentences = result["sentence_info"]
+                self.assertEqual([s["text"] for s in sentences], ["<|en|>go", "<|en|>B2"])
+                self.assertEqual(
+                    [(s["start"], s["end"]) for s in sentences], [(100, 900), (1100, 2000)]
+                )
+
+    def _check_vad_chunk_alignment(
+        self, chunks, expected_texts, punc_input, *, speaker=False,
+        raw_text=False, english=False, timestamps=None,
+    ):
+        """Keep model responses fixed; exercise real VAD merging and speaker assignment."""
+        am = self._make_auto_model(
+            punc_model=MagicMock(),
+            spk_model=MagicMock() if speaker else None,
+            spk_mode="punc_segment",
+        )
+        if speaker:
+            am.cb_model = MagicMock(return_value=np.arange(len(chunks)))
+        if timestamps is None:
+            timestamps = [
+                [[i * 200, (i + 1) * 200] for i in range(len(text.split()))]
+                for text in chunks
+            ]
+        segments = []
+        offset = 0
+        for stamps in timestamps:
+            segments.append([offset, offset + stamps[-1][1]])
+            offset = segments[-1][1]
+        order = iter(sorted(range(len(chunks)), key=lambda i: segments[i][1] - segments[i][0]))
+        punc_array = []
+        for i, stamps in enumerate(timestamps):
+            punc_array.extend([1] * (len(stamps) - 1) + [3 if i == len(chunks) - 1 else 2])
+        top_text = " ".join(expected_texts)
+
+        def infer(data, input_len=None, model=None, kwargs=None, **cfg):
+            if model is am.vad_model:
+                return [{"key": "chunk_alignment", "value": [s[:] for s in segments]}]
+            if model is am.model:
+                self.assertEqual(len(data), 1)
+                i = next(order)
+                return [{"text": chunks[i], "timestamp": [t[:] for t in timestamps[i]]}]
+            if model is am.spk_model:
+                return [{"spk_embedding": torch.ones(1, 4)} for _ in data]
+            if model is am.punc_model:
+                self.assertEqual(data, punc_input)
+                return [{"text": top_text, "punc_array": punc_array}]
+            self.fail("Unexpected model")
+
+        am.inference = infer
+        result = am.inference_with_vad(
+            np.zeros(offset * 16, dtype=np.float32),
+            sentence_timestamp=True, return_raw_text=raw_text, en_post_proc=english,
+        )[0]
+        self.assertEqual(result["text"], top_text)
+        sentences = result["sentence_info"]
+        self.assertEqual([s["text"] for s in sentences], expected_texts)
+        expected_all = []
+        for i, sentence in enumerate(sentences):
+            expected = [[a + segments[i][0], b + segments[i][0]] for a, b in timestamps[i]]
+            expected_all.extend(expected)
+            self.assertEqual(sentence["timestamp"], expected)
+            self.assertEqual((sentence["start"], sentence["end"]), (expected[0][0], expected[-1][1]))
+            if speaker:
+                self.assertEqual(sentence["spk"], i)
+        self.assertEqual(result["timestamp"], expected_all)
+        if raw_text:
+            self.assertEqual(result["raw_text"], " ".join(chunks))
+        return result
+
+    def test_chinese_vad_boundaries_preserve_timestamp_units(self):
+        chunks = ["今 天 天 气 很 好", "我 们 去 公 园 吧"]
+        for speaker in (False, True):
+            for raw_text in (False, True):
+                with self.subTest(speaker=speaker, raw_text=raw_text):
+                    self._check_vad_chunk_alignment(
+                        chunks, ["今天天气很好，", "我们去公园吧。"],
+                        "今 天 天 气 很 好我 们 去 公 园 吧",
+                        speaker=speaker, raw_text=raw_text,
+                    )
+
+    def test_chinese_vad_boundaries_restore_sorted_segments(self):
+        for speaker in (False, True):
+            with self.subTest(speaker=speaker):
+                self._check_vad_chunk_alignment(
+                    ["今 天 天 气 很 好", "我 们 去 公 园 吧", "一 起 出 发"],
+                    ["今天天气很好，", "我们去公园吧，", "一起出发。"],
+                    "今 天 天 气 很 好我 们 去 公 园 吧一 起 出 发",
+                    speaker=speaker,
+                )
+
+    def test_chinese_vad_boundaries_remove_rich_tags_only_for_alignment(self):
+        self._check_vad_chunk_alignment(
+            ["<|zh|><|NEUTRAL|>今 天 天 气 很 好", "<|zh|>我 们 去 公 园 吧"],
+            ["今天天气很好，", "我们去公园吧。"],
+            "今 天 天 气 很 好我 们 去 公 园 吧",
+            speaker=True, raw_text=True,
+        )
+
+    def test_mixed_vad_boundaries_preserve_timestamp_units(self):
+        self._check_vad_chunk_alignment(
+            ["你 好 hello", "world 我 来"],
+            ["你好 hello，", "world 我来。"],
+            "你 好 hello world 我 来",
+            raw_text=True,
+        )
+
+    def test_english_vad_boundaries_preserve_timestamp_units(self):
+        self._check_vad_chunk_alignment(
+            ["hello world", "from funasr"],
+            ["hello world,", "from funasr."],
+            "hello world from funasr",
+            english=True, raw_text=True,
+        )
 
 class TestCTTransformerPunctuation(unittest.TestCase):
     """Keep CT-Transformer text and punctuation-array endings consistent."""

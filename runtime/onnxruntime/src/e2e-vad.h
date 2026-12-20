@@ -15,6 +15,7 @@
 #include <iostream>
 #include <numeric>
 #include <cassert>
+#include <cstdint>
 
 namespace funasr {
 enum class VadStateMachine {
@@ -387,8 +388,8 @@ private:
     int idx_pre_chunk = 0;
     bool max_time_out;
     std::vector<float> decibel;
-    long data_buf_size = 0;
-    long data_buf_all_size = 0;
+    int64_t data_buf_size = 0;
+    int64_t data_buf_all_size = 0;
     std::vector<float> waveform;
 
     void AllResetDetection() {
@@ -463,7 +464,7 @@ private:
       while (data_buf_start_frame < frame_idx) {
         if (data_buf_size >= frame_sample_length) {
           data_buf_start_frame += 1;
-          data_buf_size = data_buf_all_size - data_buf_start_frame * frame_sample_length;
+          data_buf_size = data_buf_all_size - (int64_t)data_buf_start_frame * frame_sample_length;
         }
       }
     }
@@ -478,7 +479,7 @@ private:
             expected_sample_number += int(extra_sample);
         }
         if (end_point_is_sent_end) {
-            expected_sample_number = std::max<long>(expected_sample_number, data_buf_size);
+            expected_sample_number = std::max<int64_t>(expected_sample_number, data_buf_size);
         }
         if (data_buf_size < expected_sample_number) {
             std::cout << "error in calling pop data_buf\n";

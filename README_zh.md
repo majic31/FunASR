@@ -26,13 +26,31 @@
 
 ---
 
+## 最新动态
+
+- **新模型 Qwen-Audio-Jev：** 这段音乐里是哪种乐器？给它一段音频和一组候选答案，它会选出一项，而不是把声音转写成文字。 [用源码版跑 Tiny](./examples/qwen_audio_jev/README_zh.md) · [试听示例](https://qwenaudio.github.io/qwen-audio-jev/#demos)
+- **MOSS-Transcribe-Diarize：** 对长录音一次生成逐字稿、时间戳和匿名说话人标签。 [部署指南](./docs/moss_transcribe_diarize_zh.md)
+- **Fun-ASR-Nano 原生接入 Transformers：** 用 Hugging Face 权重在本地转写录音。 [快速开始](./docs/transformers_native_zh.md)
+
+[完整版本记录](https://github.com/modelscope/FunASR/releases)
+
+---
+
 ## 快速开始
+
+FunASR 对你有帮助？欢迎 [Star 项目](https://github.com/modelscope/FunASR)，让更多开发者找到它。
+
+### 原生 Transformers
+
+使用 Hugging Face API 转写 Fun-ASR-Nano，先看 [Transformers 5.17.0 CPU 快速开始](./docs/transformers_native_zh.md)，不需要安装 FunASR 工具库或执行远程 Python 代码。
+
+[Space](https://huggingface.co/spaces/FunAudioLLM/Fun-ASR-Nano) · [Notebook](https://colab.research.google.com/github/QwenAudio/Fun-ASR/blob/main/examples/colab/fun_asr_nano_transformers.ipynb) · [Python / batch examples](https://github.com/QwenAudio/Fun-ASR/tree/main/examples/transformers)
+
+### FunASR 工具库与流水线
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/modelscope/FunASR/blob/main/examples/colab/funasr_quickstart.ipynb)
 
 不想先配置本地环境？可以打开 [Colab 快速体验](./examples/colab/README_zh.md) 在浏览器里转写公开样例或上传自己的音频。
-
-FunASR 对你有帮助？欢迎 [Star 项目](https://github.com/modelscope/FunASR)，让更多开发者找到它。
 
 ```bash
 pip install torch torchaudio
@@ -107,7 +125,7 @@ results = model.generate(["audio1.wav", "audio2.wav"], language="auto")
 >
 > **接入 AI Agent：** [MCP 服务](examples/mcp_server/) 支持 Claude/Cursor · [OpenAI API](examples/openai_api/README_zh.md) 支持 LangChain/Dify/AutoGen
 >
-> **接入语音 Agent：** [OpenClaw 实时转写插件](integrations/openclaw/) 支持私有部署的 Talk 与 Voice Call 转写
+> **接入语音 Agent：** [OpenClaw 实时转写插件](integrations/openclaw/#compatibility)（实验性；依赖尚未合并的上游 SDK 补丁）· [Hugging Face speech-to-speech + SenseVoice](./docs/community_projects_zh.md#speech-to-speech)（已合入源码，v1.0.0 尚未包含）
 
 ### 为什么选 FunASR？
 
@@ -116,6 +134,7 @@ FunASR 是工具箱，需要分别选择任务、checkpoint 和运行时。
 
 | 任务 | Checkpoint 或 pipeline | 运行时入口 | 主要边界 |
 |---|---|---|---|
+| 对录音回答预设问题 | Qwen-Audio-Jev / Jev-Tiny | [本地 Python SDK（Tiny 可用 CPU，两款均支持 CUDA）](./examples/qwen_audio_jev/README_zh.md) · [vLLM 批量推理](./examples/qwen_audio_jev/README_zh.md#jev-vllm) | 返回判断，不返回逐字稿或时间戳。 |
 | 文件转写及情感/事件标签 | SenseVoiceSmall | Python `AutoModel`，CPU 或 GPU | 五语种 checkpoint；标签不代表说话人身份。 |
 | LLM 文件转写 | Fun-ASR-Nano | `AutoModel`；文档指定的 GPU 拆分引擎 `AutoModelVLLM` | 基础 Nano 覆盖中/英/日及中文方言/口音；时间戳取决于 checkpoint 和路径。 |
 | 更多语种的文件转写 | Fun-ASR-MLT-Nano | Python `AutoModel` | 独立的 31 语种 checkpoint，不能把其覆盖范围归给基础 Nano。 |
@@ -146,21 +165,13 @@ checkpoint/revision、音频集、硬件、批量大小、预热、计时范围�
 
 ---
 
-## 最新动态
-
-- **MOSS-Transcribe-Diarize** 已接入 FunASR 服务、Docker、Kubernetes、vLLM/SGLang 工作流和 FunClip，一次完成长音频转写、时间戳与匿名说话人标注。[部署 MOSS ->](./docs/moss_transcribe_diarize_zh.md)
-- **FunASR 1.4.14** 补齐 MOSS 服务与 Model Zoo 入口，提升实时服务稳定性，并保留 NumPy ABI 兼容保护。升级命令：`python -m pip install -U "funasr==1.4.14"`。[发布页 ->](https://github.com/modelscope/FunASR/releases/tag/v1.4.14)
-- **工业部署** 新增更快、更稳定的实时服务，以及覆盖 Linux、macOS、Windows 十种目标的 llama.cpp 预编译包。[GPU 服务 ->](./docs/vllm_guide_zh.md) · [CPU/端侧包 ->](https://www.funasr.com/deploy/llama-cpp.html)
-
-> 完整改动记录和可下载资产请查看 [GitHub Releases](https://github.com/modelscope/FunASR/releases)。
-
----
-
 ## 安装
 
 ```bash
-pip install funasr
+python -m pip install -U "funasr==1.4.29"
 ```
+
+[安装包版本说明](https://github.com/modelscope/FunASR/releases/tag/v1.4.29)
 
 <details><summary>从源码安装</summary>
 
@@ -184,7 +195,9 @@ pip install -e ./
 
 | 模型 | 任务 | 语言 | 参数量 | 链接 |
 |------|------|------|--------|------|
-| **Fun-ASR-Nano** | 识别 | 中/英/日 + 中文方言 | 800M | [⭐](https://www.modelscope.cn/models/FunAudioLLM/Fun-ASR-Nano-2512) [🤗](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512) [GGUF](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-GGUF) |
+| **Qwen-Audio-3.1-Jev** | 音频判断：从候选项选择、作二元判断或按量表打分 | — | ≈ 636M 编码器 + 35B 混合专家语言模型 | [HF](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev) · [ModelScope](https://modelscope.cn/models/FunAudioLLM/Qwen-Audio-3.1-Jev) |
+| **Qwen-Audio-3.1-Jev-Tiny** | 适合先试用；还支持对文件每 160 毫秒输出一次判断 | — | ≈ 160M 编码器 + 0.8B 稠密语言模型 | [HF](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) · [ModelScope](https://modelscope.cn/models/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) |
+| **Fun-ASR-Nano** | 识别 | 中/英/日 + 中文方言 | 800M | [⭐](https://www.modelscope.cn/models/FunAudioLLM/Fun-ASR-Nano-2512) [HF / Transformers](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512-hf) · [HF / FunASR](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512) [GGUF](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-GGUF) |
 | **Fun-ASR-MLT-Nano** | 识别 | 31 种语言 | 800M | [⭐](https://www.modelscope.cn/models/FunAudioLLM/Fun-ASR-MLT-Nano-2512) [🤗](https://huggingface.co/FunAudioLLM/Fun-ASR-MLT-Nano-2512) |
 | **SenseVoiceSmall** | 识别 + 情感 + 事件 | 中/英/日/韩/粤 | 234M | [⭐](https://www.modelscope.cn/models/iic/SenseVoiceSmall) [🤗](https://huggingface.co/FunAudioLLM/SenseVoiceSmall) [GGUF](https://huggingface.co/FunAudioLLM/SenseVoiceSmall-GGUF) [论文](https://arxiv.org/abs/2407.04051) |
 | **MOSS-Transcribe-Diarize** | 第三方 OpenMOSS：离线识别 + 时间戳 + 匿名说话人 | 以官方模型卡为准 | 以官方模型卡为准 | [🤗](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) [指南](./docs/moss_transcribe_diarize_zh.md) |
@@ -202,6 +215,8 @@ pip install -e ./
 ---
 
 ## 使用示例
+
+要的是标签而不是逐字稿？[用 Qwen-Audio-Jev 判断一段录音里的乐器](./examples/qwen_audio_jev/README_zh.md)，生成一份本地 JSON 结果。已有自己的标注音频时，可以[用 FunASR 微调 Jev](./examples/qwen_audio_jev/finetune/README_zh.md)。
 
 > [Python 教程](./docs/tutorial/README_zh.md) · [SDK 参数与输出](./docs/python_api_zh.md) · [训练与微调](./docs/training_zh.md) · [模型注册](./docs/model_registration_zh.md)
 

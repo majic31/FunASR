@@ -70,6 +70,11 @@ def ts_prediction_lfr6_standard(
             torch.where(peaks >= 1.0 - 1e-4)[0].cpu().numpy() + force_time_shift
         )  # total offset
     num_frames = peaks.shape[0]
+    # CIF fires at most once per frame, so a heavy last frame can still owe fires;
+    # spread them over the rest of the segment so every token keeps a timestamp.
+    missing = len(char_list) + 1 - len(fire_place)
+    if missing > 0:
+        fire_place = np.append(fire_place, np.linspace(fire_place[-1], num_frames, missing + 1)[1:])
     timestamp_list = []
     new_char_list = []
     # for bicif model trained with large data, cif2 actually fires when a character starts
@@ -150,16 +155,10 @@ def timestamp_sentence(
         return res
 
     if punc_id_list is None or len(punc_id_list) == 0:
-        res.append(
-            {
-                "text": text_postprocessed.split(),
-                "start": timestamp_postprocessed[0][0],
-                "end": timestamp_postprocessed[-1][1],
-                "timestamp": timestamp_postprocessed,
-            }
-        )
-        return res
-    if len(punc_id_list) != len(timestamp_postprocessed):
+        # No punctuation: the loop below yields a single sentence whose text is a
+        # string, like every other result.
+        punc_id_list = []
+    elif len(punc_id_list) != len(timestamp_postprocessed):
         logging.warning("length mismatch between punc and timestamp")
     sentence_text = ""
     sentence_text_seg = ""
@@ -189,11 +188,15 @@ def timestamp_sentence(
 
         punc_id = int(punc_id) if punc_id is not None else 1
         sentence_end = timestamp[1] if timestamp is not None else sentence_end
-        sentence_text_seg = (
-            sentence_text_seg[:-1] if sentence_text_seg and sentence_text_seg[-1] == " " else sentence_text_seg
-        )
+        # Latin tokens are inserted with a leading space. Drop one leading
+        # space, as timestamp_sentence_en does, so a sentence that starts
+        # with an English word is not stored as " iphone...".
+        if sentence_text.startswith(" "):
+            sentence_text = sentence_text[1:]
         if punc_id > 1:
             sentence_text += punc_list[punc_id - 2]
+            if sentence_text_seg.endswith(" "):
+                sentence_text_seg = sentence_text_seg[:-1]
             if return_raw_text:
                 res.append(
                     {
@@ -217,6 +220,17 @@ def timestamp_sentence(
             sentence_text_seg = ""
             ts_list = []
             sentence_start = None
+            sentence_end = None
+    if sentence_text and all(timestamp is not None for timestamp in ts_list):
+        sentence = {
+            "text": sentence_text,
+            "start": sentence_start,
+            "end": sentence_end,
+            "timestamp": ts_list,
+        }
+        if return_raw_text:
+            sentence["raw_text"] = sentence_text_seg.rstrip()
+        res.append(sentence)
     return res
 
 
@@ -243,16 +257,10 @@ def timestamp_sentence_en(
         return res
 
     if punc_id_list is None or len(punc_id_list) == 0:
-        res.append(
-            {
-                "text": text_postprocessed.split(),
-                "start": timestamp_postprocessed[0][0],
-                "end": timestamp_postprocessed[-1][1],
-                "timestamp": timestamp_postprocessed,
-            }
-        )
-        return res
-    if len(punc_id_list) != len(timestamp_postprocessed):
+        # No punctuation: the loop below yields a single sentence whose text is a
+        # string, like every other result.
+        punc_id_list = []
+    elif len(punc_id_list) != len(timestamp_postprocessed):
         logging.warning("length mismatch between punc and timestamp")
     sentence_text = ""
     sentence_text_seg = ""
@@ -263,9 +271,10 @@ def timestamp_sentence_en(
     punc_stamp_text_list = list(
         zip_longest(punc_id_list, timestamp_postprocessed, texts, fillvalue=None)
     )
-    is_sentence_start = True
     for punc_stamp_text in punc_stamp_text_list:
         punc_id, timestamp, text = punc_stamp_text
+        if sentence_start is None and timestamp is not None:
+            sentence_start = timestamp[0]
         # sentence_text += text if text is not None else ''
         if text is not None:
             if "a" <= text[0] <= "z" or "A" <= text[0] <= "Z":
@@ -283,11 +292,7 @@ def timestamp_sentence_en(
         sentence_end = timestamp[1] if timestamp is not None else sentence_end
         if sentence_text.startswith(" "):
             sentence_text = sentence_text[1:]
-        if is_sentence_start:
-            sentence_start = timestamp[0] if timestamp is not None else sentence_start
-            is_sentence_start = False
         if punc_id > 1:
-            is_sentence_start = True
             sentence_text += punc_list[punc_id - 2]
             if sentence_text_seg.endswith(" "):
                 sentence_text_seg = sentence_text_seg[:-1]
@@ -313,4 +318,16 @@ def timestamp_sentence_en(
             sentence_text = ""
             sentence_text_seg = ""
             ts_list = []
+            sentence_start = None
+            sentence_end = None
+    if sentence_text and all(timestamp is not None for timestamp in ts_list):
+        sentence = {
+            "text": sentence_text,
+            "start": sentence_start,
+            "end": sentence_end,
+            "timestamp": ts_list,
+        }
+        if return_raw_text:
+            sentence["raw_text"] = sentence_text_seg.rstrip()
+        res.append(sentence)
     return res

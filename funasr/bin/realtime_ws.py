@@ -1090,6 +1090,20 @@ class RealtimeASRSession:
                 recent_end_ms = self.segment_best_partial_end_ms
                 recent_observations = self.segment_best_partial_observation_count
                 recent_eligible = True
+            merged_tail_gap_ms = int(seg[1]) - int(self.segment_partial_end_ms)
+            if (
+                len(_normalize_transcript(self.segment_partial_text))
+                > len(_normalize_transcript(recent_partial))
+                and self.segment_partial_observation_count >= 2
+                and int(self.segment_partial_start_ms) == int(seg[0])
+                and -max(100, decode_chunk_ms) <= merged_tail_gap_ms
+                and merged_tail_gap_ms <= max(100, decode_chunk_ms * 2)
+            ):
+                recent_partial = self.segment_partial_text.strip()
+                recent_start_ms = self.segment_partial_start_ms
+                recent_end_ms = self.segment_partial_end_ms
+                recent_observations = self.segment_partial_observation_count
+                recent_eligible = True
             tail_gap_ms = int(seg[1]) - int(recent_end_ms)
             recent_partial, recent_hallucinated = detect_and_fix_hallucination(
                 recent_partial
@@ -1334,6 +1348,9 @@ def load_models(args):
             gpu_memory_utilization=getattr(args, 'gpu_memory_utilization', 0.8),
             max_model_len=getattr(args, 'max_model_len', 2048),
             enforce_eager=getattr(args, 'enforce_eager', False),
+            vllm_kwargs={"hf_overrides": getattr(args, "hf_overrides", None)}
+            if getattr(args, "hf_overrides", None)
+            else {},
         )
         _vllm_engine = RealtimeBatchingEngine(
             engine,
@@ -1600,12 +1617,25 @@ async def main(args):
         await asyncio.Future()
 
 
+def _parse_hf_overrides(value):
+    overrides = json.loads(value)
+    if not isinstance(overrides, dict):
+        raise argparse.ArgumentTypeError("--hf-overrides must be a JSON object")
+    return overrides
+
+
 def build_arg_parser():
     parser = argparse.ArgumentParser(description="Fun-ASR-Nano Streaming WebSocket Server")
     parser.add_argument("--port", type=int, default=10095)
     parser.add_argument("--model", type=str, default="FunAudioLLM/Fun-ASR-Nano-2512")
     parser.add_argument("--hub", type=str, default="ms", choices=["ms", "hf"])
     parser.add_argument("--device", type=str, default="cuda:0")
+    parser.add_argument(
+        "--hf-overrides",
+        type=_parse_hf_overrides,
+        default=None,
+        help=("JSON object forwarded to the vLLM model configuration."),
+    )
     parser.add_argument(
         "--vad-device",
         type=str,

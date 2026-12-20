@@ -247,7 +247,7 @@ footer a{color:#60a5fa}
 <div class="card">
 <div class="card-title"><a href="https://github.com/langflow-ai/langflow">Langflow</a></div>
 <div class="card-stars">75K+ stars</div>
-<div class="card-desc">A visual workflow and agent platform with a dedicated FunASR speech-to-text component merged in <a href="https://github.com/langflow-ai/langflow/pull/14225">#14225</a>. It defaults to local <code>/v1</code> and <code>sensevoice</code>, with optional gateway authentication and language selection; add a self-hosted service host to Langflow's SSRF allow-list when that protection is enabled.</div>
+<div class="card-desc">FunASR transcription was merged into <code>release-1.13.0</code> via <a href="https://github.com/langflow-ai/langflow/pull/14225">#14225</a>, but is <strong>not included</strong> in stable <code>Langflow 1.12.1</code> or <code>lfx-bundles 1.1.23</code> (checked 2026-09-10). The <a href="https://github.com/langflow-ai/langflow/blob/8a56d1b1c93c30661984f3626e8969e41cfcf10a/src/bundles/lfx-bundles/src/lfx_bundles/funasr/funasr_transcription.py">reviewed source</a> defaults to <code>/v1</code> and <code>sensevoice</code>, with gateway auth, language selection and a private-host SSRF allow-list. Until its release, use the <a href="https://github.com/modelscope/FunASR/tree/main/examples/openai_api">FunASR API</a> directly.</div>
 <div><span class="card-tag">Workflow</span><span class="card-tag">Local FunASR</span><span class="card-tag">OpenAI-compat</span></div>
 </div>
 <div class="card">
@@ -277,8 +277,13 @@ footer a{color:#60a5fa}
 <div class="card">
 <div class="card-title"><a href="https://github.com/BerriAI/litellm">LiteLLM</a></div>
 <div class="card-stars">54.3K stars</div>
-<div class="card-desc">OpenAI-compatible AI Gateway. FunASR / SenseVoice can be routed through <code>custom_openai</code> as a self-hosted transcription endpoint.</div>
+<div class="card-desc">OpenAI-compatible AI Gateway. Use <code>openai/sensevoice</code> with an explicit <code>api_base: http://127.0.0.1:8000/v1</code> for a self-hosted FunASR transcription server on the same host. <code>sensevoice</code> is a server model alias, not a checkpoint repository ID; containers need a backend address reachable from inside the container. The <a href="https://github.com/BerriAI/litellm-docs/pull/610">configuration docs PR</a> is awaiting upstream merge.</div>
 <div><span class="card-tag">AI Gateway</span><span class="card-tag">OpenAI-compatible</span></div>
+</div>
+<div class="card">
+<div class="card-title"><a href="https://github.com/huggingface/speech-to-speech">speech-to-speech</a></div>
+<div class="card-desc">Hugging Face's voice-agent pipeline has merged the native SenseVoiceSmall / FunASR backend in <a href="https://github.com/huggingface/speech-to-speech/pull/319">#319</a>. It is not included in v1.0.0; use the <a href="/en/docs/community.html#speech-to-speech">pinned source-install guide</a> and configure LLM/TTS separately.</div>
+<div><span class="card-tag">Voice agents</span><span class="card-tag">Source integration</span></div>
 </div>
 <div class="card">
 <div class="card-title"><a href="https://github.com/pipecat-ai/pipecat">Pipecat</a></div>
@@ -294,8 +299,8 @@ footer a{color:#60a5fa}
 </div>
 <div class="card">
 <div class="card-title"><a href="https://marketplace.dify.ai/plugin/langgenius/funasr">Dify · Official FunASR Plugin</a></div>
-<div class="card-stars">150K stars · 352 installs</div>
-<div class="card-desc">The official FunASR plugin 0.1.1 is live on Dify Marketplace with SenseVoice, Fun-ASR-Nano, and Paraformer presets, supporting 25 MB uploads.</div>
+<div class="card-stars">FunASR plugin 0.1.4 · 25 MB uploads</div>
+<div class="card-desc">Set Server URL to an address the plugin can reach. For a service named <code>funasr</code> on the same Docker network, use <code>http://funasr:8000/v1</code>. The default model is <code>sensevoice</code>.</div>
 <div><span class="card-tag">Official Plugin</span><span class="card-tag">Speech-to-Text</span></div>
 </div>
 <div class="card">

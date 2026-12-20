@@ -22,6 +22,18 @@ from funasr.models.paraformer.search import Hypothesis
 from .utils.ctc_alignment import ctc_forced_align
 
 
+def _is_hangul(char):
+    """Return True for Hangul syllables and jamo."""
+    code = ord(char)
+    return (
+        0xAC00 <= code <= 0xD7A3  # syllables
+        or 0x1100 <= code <= 0x11FF  # jamo
+        or 0x3130 <= code <= 0x318F  # compatibility jamo
+        or 0xA960 <= code <= 0xA97F  # jamo extended-A
+        or 0xD7B0 <= code <= 0xD7FF  # jamo extended-B
+    )
+
+
 class SinusoidalPositionEncoder(torch.nn.Module):
     """ """
 
@@ -655,6 +667,30 @@ class SenseVoiceEncoderSmall(nn.Module):
         return xs_pad, olens
 
 
+def _prepare_fbank(features, lengths):
+    """Return a batch and one valid frame count per row, excluding the query tokens."""
+    if features.ndim == 2:
+        features = features.unsqueeze(0)
+    if features.ndim != 3:
+        raise ValueError("Expected fbank features shaped (frames, bins) or (batch, frames, bins)")
+
+    batch, frames, _ = features.shape
+    if lengths is None:
+        return features, torch.full((batch,), frames, dtype=torch.long, device=features.device)
+
+    lengths = torch.as_tensor(lengths)
+    if lengths.ndim == 0 or lengths.shape == (batch, 1):
+        lengths = lengths.reshape(-1)
+    if lengths.shape != (batch,):
+        raise ValueError("Expected one data_lengths value per fbank sample")
+    if lengths.dtype == torch.bool or lengths.is_complex():
+        raise ValueError("data_lengths must contain integer frame counts")
+    counts = lengths.long()
+    if not ((lengths == counts) & (counts >= 0) & (counts <= frames)).all():
+        raise ValueError(f"data_lengths must contain integer frame counts between 0 and {frames}")
+    return features, counts
+
+
 @tables.register("model_classes", "SenseVoiceSmall")
 class SenseVoiceSmall(nn.Module):
     """CTC-attention hybrid Encoder-Decoder model"""
@@ -1003,7 +1039,8 @@ class SenseVoiceSmall(nn.Module):
         
             Args:
                 data_in: Input data (audio samples, file paths, or text).
-                data_lengths: Lengths of each input sample in the batch.
+                data_lengths: For fbank tensors, pass the valid frame count per row
+                    before query tokens. Omit only when all frames are valid.
                 key: Sample identifiers.
                 tokenizer: Tokenizer instance for text encoding/decoding.
                 frontend: Audio frontend for feature extraction.
@@ -1013,11 +1050,7 @@ class SenseVoiceSmall(nn.Module):
         if (
             isinstance(data_in, torch.Tensor) and kwargs.get("data_type", "sound") == "fbank"
         ):  # fbank
-            speech, speech_lengths = data_in, data_lengths
-            if len(speech.shape) < 3:
-                speech = speech[None, :, :]
-            if speech_lengths is None:
-                speech_lengths = speech.shape[1]
+            speech, speech_lengths = _prepare_fbank(data_in, data_lengths)
         else:
             # extract fbank feats
             time1 = time.perf_counter()
@@ -1052,21 +1085,21 @@ class SenseVoiceSmall(nn.Module):
         use_itn = kwargs.get("use_itn", False)
         textnorm = kwargs.get("text_norm", None)
         output_timestamp = kwargs.get("output_timestamp", False)
+        merge_korean_subwords = kwargs.get("merge_korean_subwords", False)
 
         if textnorm is None:
             textnorm = "withitn" if use_itn else "woitn"
         textnorm_query = self.embed(
             torch.LongTensor([[self.textnorm_dict[textnorm]]]).to(speech.device)
         ).repeat(speech.size(0), 1, 1)
-        speech = torch.cat((textnorm_query, speech), dim=1)
-        speech_lengths += 1
 
         event_emo_query = self.embed(torch.LongTensor([[1, 2]]).to(speech.device)).repeat(
             speech.size(0), 1, 1
         )
-        input_query = torch.cat((language_query, event_emo_query), dim=1)
+        input_query = torch.cat((language_query, event_emo_query, textnorm_query), dim=1)
         speech = torch.cat((input_query, speech), dim=1)
-        speech_lengths += 3
+        # The caller may reuse the same lengths for a second pass with timestamps.
+        speech_lengths = speech_lengths + input_query.size(1)
 
         # Encoder
         encoder_out, encoder_out_lens = self.encoder(speech, speech_lengths)
@@ -1107,8 +1140,10 @@ class SenseVoiceSmall(nn.Module):
                 ibest_writer["text"][key[i]] = text
 
             if output_timestamp:
-                text_timestamp_list = self.post(timestamp)
-                text = ' '.join([sub_list[0] for sub_list in text_timestamp_list])
+                text_timestamp_list = self.post(
+                    timestamp, merge_korean_subwords=merge_korean_subwords
+                )
+                text = " ".join([sub_list[0] for sub_list in text_timestamp_list])
                 timestamp_list = [sub_list[1:] for sub_list in text_timestamp_list]
                 result_i = {"key": key[i], "text": text, "timestamp": timestamp_list}
                 results.append(result_i)
@@ -1117,28 +1152,50 @@ class SenseVoiceSmall(nn.Module):
                 results.append(result_i)
         return results, meta_data
 
-    def post(self, timestamp):
+    def post(self, timestamp, merge_korean_subwords=False):
         """Post.
         
             Args:
                 timestamp: TODO.
+                merge_korean_subwords: Join a Hangul piece without a leading
+                    ``▁`` to the preceding Hangul piece of the same word, keeping
+                    the first start and the last end. Other scripts are unchanged.
             """
         timestamp_new = []
+        prev_word = None
         for i, t in enumerate(timestamp):
             word, start, end = t
             start = int(start * 1000)
             end = int(end * 1000)
-            prev_word = timestamp_new[-1][0] if len(timestamp_new)>0 else None
-            if word == '▁':
+            if word == "▁":
+                prev_word = None
                 continue
             elif word.startswith("▁"):
                 word = word[1:]
                 timestamp_new.append([word, start, end])
-            elif prev_word and prev_word.isalpha() and prev_word.isascii() and word.isalpha() and word.isascii():
+            elif (
+                prev_word
+                and prev_word.isalpha()
+                and prev_word.isascii()
+                and word.isalpha()
+                and word.isascii()
+            ):
                 timestamp_new[-1][2] = end
                 timestamp_new[-1][0] += word
+                word = timestamp_new[-1][0]
+            elif (
+                merge_korean_subwords
+                and prev_word
+                and word
+                and _is_hangul(prev_word[-1])
+                and _is_hangul(word[0])
+            ):
+                timestamp_new[-1][2] = end
+                timestamp_new[-1][0] += word
+                word = timestamp_new[-1][0]
             else:
                 timestamp_new.append([word, start, end])
+            prev_word = word
         return timestamp_new
 
     def export(self, **kwargs):

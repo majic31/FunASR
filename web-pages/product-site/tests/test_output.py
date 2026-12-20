@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -17,10 +18,18 @@ from registry import BENCHMARK_FIELDS, load_registry  # noqa: E402
 from validate import validate_output  # noqa: E402
 
 
+@pytest.fixture(scope='module')
+def built_site(tmp_path_factory):
+    """Share one build among tests that only read the generated files."""
+    output = tmp_path_factory.mktemp('product-site')
+    build(output)
+    return output
+
+
 @pytest.fixture
-def built_site(tmp_path):
-    build(tmp_path)
-    return tmp_path
+def mutable_site(built_site, tmp_path):
+    """Give each validation failure its own copy to corrupt."""
+    return shutil.copytree(built_site, tmp_path / 'site')
 
 
 def read_soup(path: Path) -> BeautifulSoup:
@@ -75,12 +84,16 @@ def test_homepage_routes_each_project_by_workload(built_site, relative, markers)
         (
             'index.html',
             '为你的应用，选对模型。',
-            ('/go/fun-asr', '/go/sensevoice', '/go/funclip', '/docs/moss-transcribe-diarize.html'),
+            ('/go/fun-asr', '/go/sensevoice', '/go/funclip', '/docs/moss-transcribe-diarize.html',
+             '/docs/qwen-audio-jev.html', '/docs/qwen-audio-jev-finetuning.html',
+             'https://github.com/QwenAudio/Qwen-Audio-Jev/blob/9e2d72772d6bd57ae703ff9b9c13c3a21a6fdecb/docs/transcript-review.md#中文指南'),
         ),
         (
             'en/index.html',
             'The right model for your application.',
-            ('/go/fun-asr', '/go/sensevoice', '/go/funclip', '/en/docs/moss-transcribe-diarize.html'),
+            ('/go/fun-asr', '/go/sensevoice', '/go/funclip', '/en/docs/moss-transcribe-diarize.html',
+             '/en/docs/qwen-audio-jev.html', '/en/docs/qwen-audio-jev-finetuning.html',
+             'https://github.com/QwenAudio/Qwen-Audio-Jev/blob/9e2d72772d6bd57ae703ff9b9c13c3a21a6fdecb/docs/transcript-review.md'),
         ),
     ),
 )
@@ -95,7 +108,15 @@ def test_homepage_surfaces_focused_repository_router_before_deployment_choice(
     assert selector
     assert router.get_text(' ', strip=True).find(heading) >= 0
     assert list(soup.select('section')).index(router) < list(soup.select('section')).index(selector)
-    assert tuple(link['href'] for link in router.select('a[href]')) == routes
+    assert tuple(link['href'] for link in router.select('.repository-router-links a[href]')) == routes[:4]
+    entry = router.select_one('[data-jev-guides]')
+    assert entry.h3.a.get_text(strip=True) == 'Qwen-Audio-Jev'
+    assert entry.h3.a['href'] == 'https://github.com/QwenAudio/Qwen-Audio-Jev'
+    assert [a['href'] for a in entry.select('.jev-guide-links a')] == list(routes[4:])
+    for path in routes[4:6]:
+        guide = read_soup(route_path(built_site, path))
+        assert 'jev' in guide.select_one('.docs-article').get_text().lower()
+    assert 'GitHub' in entry.select('a')[-1].get_text()
 
 
 def test_every_deployment_page_has_operational_contract(built_site):
@@ -588,48 +609,53 @@ def test_subtitle_edit_blog_is_bilingual_and_evidence_backed(
 def test_blog_indexes_surface_subtitle_edit_release(built_site, relative, href):
     soup = read_soup(built_site / relative)
 
-    assert soup.select_one(f'a[href="{href}"]')
+    archive_route = '/' + str(Path(relative).parent) + '/archive/'
+    assert soup.select_one(f'[data-blog-more] a[href="{archive_route}"]')
+    assert not soup.select_one(f'[data-blog-story][href="{href}"]')
+    archive = read_soup(built_site / archive_route.lstrip('/') / 'index.html')
+    assert archive.select_one(f'a[href="{href}"]')
+    assert read_soup(built_site / href.lstrip('/')).select_one('article h1')
 
 
 def test_complete_build_passes_output_validation(built_site):
     assert validate_output(built_site) == []
 
 
-def test_broken_internal_link_fails_validation(built_site):
-    page = built_site / 'index.html'
+def test_broken_internal_link_fails_validation(mutable_site):
+    page = mutable_site / 'index.html'
     html = page.read_text(encoding='utf-8')
     page.write_text(html.replace('/deploy/', '/missing/', 1), encoding='utf-8')
 
-    assert '/index.html: broken internal link /missing/' in validate_output(built_site)
+    assert '/index.html: broken internal link /missing/' in validate_output(mutable_site)
 
 
-def test_missing_language_peer_fails_validation(built_site):
-    (built_site / 'en/deploy/vllm.html').unlink()
+def test_missing_language_peer_fails_validation(mutable_site):
+    (mutable_site / 'en/deploy/vllm.html').unlink()
 
-    assert any('missing hreflang peer' in error for error in validate_output(built_site))
+    assert any('missing hreflang peer' in error for error in validate_output(mutable_site))
 
 
-def test_duplicate_id_and_invalid_json_ld_fail_validation(built_site):
-    page = built_site / 'deploy/vllm.html'
+def test_duplicate_id_and_invalid_json_ld_fail_validation(mutable_site):
+    page = mutable_site / 'deploy/vllm.html'
     html = page.read_text(encoding='utf-8')
     html = html.replace('id="commands"', 'id="main"', 1)
     html = html.replace('"@context": "https://schema.org"', 'not-json', 1)
     page.write_text(html, encoding='utf-8')
-    errors = validate_output(built_site)
+    errors = validate_output(mutable_site)
 
     assert '/deploy/vllm.html: duplicate id main' in errors
     assert '/deploy/vllm.html: invalid JSON-LD' in errors
 
 
-def test_hashed_asset_tampering_fails_validation(built_site):
+def test_hashed_asset_tampering_fails_validation(mutable_site):
     manifest = __import__('json').loads(
-        (built_site / 'deployment-manifest.json').read_text(encoding='utf-8')
+        (mutable_site / 'deployment-manifest.json').read_text(encoding='utf-8')
     )
     asset = next(iter(manifest['assets']))
-    with (built_site / asset.lstrip('/')).open('ab') as stream:
+    with (mutable_site / asset.lstrip('/')).open('ab') as stream:
         stream.write(b'changed')
 
-    assert any(f'asset hash mismatch {asset}' in error for error in validate_output(built_site))
+    assert any(f'asset hash mismatch {asset}' in error for error in validate_output(mutable_site))
 
 
 @pytest.mark.parametrize(
@@ -749,12 +775,17 @@ def test_blog_index_features_latest_release_and_preserves_history(
     built_site, relative, feature_href, history_href
 ):
     soup = read_soup(built_site / relative)
-    feature = soup.select_one(f'.launch-feature a[href="{feature_href}"]')
+    feature = soup.select_one(f'[data-blog-lead] a[href="{feature_href}"]')
 
     assert feature
-    assert 'FunClip v2.2.0' in feature.get_text(' ', strip=True)
-    history = soup.select_one('.previous-release')
-    assert history
+    assert feature.select_one('h2').get_text(' ', strip=True)
+    assert 'FunClip v2.2.0' in read_soup(
+        built_site / feature_href.lstrip('/')
+    ).get_text(' ', strip=True)
+    history_route = '/' + str(Path(relative).parent) + '/releases/'
+    assert soup.select_one(f'[data-blog-more] a[href="{history_route}"]')
+    assert not soup.select_one(f'[data-blog-story][href="{history_href}"]')
+    history = read_soup(built_site / history_route.lstrip('/') / 'index.html')
     assert history.select_one(f'a[href="{history_href}"]')
     history_text = history.get_text(' ', strip=True)
     assert 'v1.4.14' in history_text

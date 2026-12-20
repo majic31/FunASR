@@ -8,7 +8,6 @@ import re
 import time
 import copy
 import torch
-import codecs
 import logging
 import tempfile
 import requests
@@ -484,7 +483,13 @@ class SeacoParaformer(BiCifParaformer, Paraformer):
         pre_acoustic_embeds, pre_token_length = predictor_outs[0], predictor_outs[1]
         pre_token_length = pre_token_length.round().long()
         if torch.max(pre_token_length) < 1:
-            return ([],)
+            # no tokens for any utterance: keep one empty result per key
+            b = encoder_out.size(0)
+            if tokenizer is None:
+                return [{"key": key[i], "token_int": []} for i in range(b)], meta_data
+            if self.predictor_name == "CifPredictorV3":
+                return [{"key": key[i], "text": "", "timestamp": []} for i in range(b)], meta_data
+            return [{"key": key[i], "text": ""} for i in range(b)], meta_data
 
         decoder_out = self._seaco_decode_with_ASF(
             encoder_out,
@@ -629,9 +634,11 @@ class SeacoParaformer(BiCifParaformer, Paraformer):
             logging.info("Attempting to parse hotwords from local txt...")
             hotword_list = []
             hotword_str_list = []
-            with codecs.open(hotword_list_or_file, "r") as fin:
+            with open(hotword_list_or_file, "r", encoding="utf-8") as fin:
                 for line in fin.readlines():
                     hw = line.strip()
+                    if not hw:
+                        continue
                     hw_list = hw.split()
                     if seg_dict is not None:
                         hw_list = seg_tokenize(hw_list, seg_dict)
@@ -656,9 +663,11 @@ class SeacoParaformer(BiCifParaformer, Paraformer):
             hotword_list_or_file = text_file_path
             hotword_list = []
             hotword_str_list = []
-            with codecs.open(hotword_list_or_file, "r") as fin:
+            with open(hotword_list_or_file, "r", encoding="utf-8") as fin:
                 for line in fin.readlines():
                     hw = line.strip()
+                    if not hw:
+                        continue
                     hw_list = hw.split()
                     if seg_dict is not None:
                         hw_list = seg_tokenize(hw_list, seg_dict)
@@ -719,6 +728,8 @@ def load_seg_dict(seg_dict_file):
         lines = f.readlines()
         for line in lines:
             s = line.strip().split()
+            if not s:
+                continue
             key = s[0]
             value = s[1:]
             seg_dict[key] = " ".join(value)

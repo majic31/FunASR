@@ -7,6 +7,37 @@ const viewports = [
   { name: 'wide', width: 1920, height: 1080 },
 ];
 
+for (const prefix of ['', '/en']) {
+  for (const width of [320, 1440]) {
+    test(`Jev tasks from ${prefix}/ at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      const row = page.locator('[data-jev-guides]');
+      for (const slug of ['qwen-audio-jev', 'qwen-audio-jev-finetuning']) {
+        await page.goto(`${prefix}/`);
+        await expect(row.getByRole('heading', { name: 'Qwen-Audio-Jev' })).toBeVisible();
+        const href = `${prefix}/docs/${slug}.html`;
+        await row.locator(`a[href="${href}"]`).click();
+        await expect(page).toHaveURL(new RegExp(`${href}$`));
+        await expect(page.locator('.docs-article')).toContainText('Jev');
+      }
+      await page.goto(`${prefix}/`);
+      const repository = row.getByRole('link', { name: 'Qwen-Audio-Jev', exact: true });
+      await expect(repository).toBeVisible();
+      await expect(repository).toHaveAttribute('href', 'https://github.com/QwenAudio/Qwen-Audio-Jev');
+      await repository.focus();
+      await page.keyboard.press('Tab');
+      await expect(row.locator(`a[href="${prefix}/docs/qwen-audio-jev.html"]`)).toBeFocused();
+      await page.keyboard.press('Shift+Tab');
+      await expect(repository).toBeFocused();
+      await expect(row.getByRole('link', { name: /GitHub/ })).toHaveAttribute('href', /transcript-review\.md/);
+      const limit = page.locator('[data-result-limitation]');
+      await expect(limit).not.toHaveText('');
+      expect(await limit.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+    });
+  }
+}
+
 for (const viewport of viewports) {
   test(`home layout is stable at ${viewport.name}`, async ({ page }, testInfo) => {
     await page.setViewportSize(viewport);
@@ -433,22 +464,34 @@ for (const viewport of [
     ]) {
       await page.goto(release.index);
       await expect(
-        page.locator(`.launch-feature a[href="${release.article}"]`),
+        page.locator(`[data-blog-lead] a[href="${release.article}"]`),
       ).toBeVisible();
-      const history = page.locator('.previous-release .post-card');
-      await expect(history).toHaveCount(4);
+      await expect(page.locator(`[data-blog-selected] a[href="${release.index}meeting-transcript-acceptance.html"]`)).toBeVisible();
+      await page.locator(`[data-blog-more] a[href="${release.index}releases/"]`).click();
+      const history = page.locator('[data-blog-view="releases"] [data-blog-story]');
+      const historySlugs = [
+        'funasr-v1-4-14-portable-source-release.html',
+        'funasr-v1-4-5-pypi-llama-cpp-release.html',
+        'funasr-v1-4-3-pypi-release.html',
+        'funasr-v1-4-0-pypi-release.html',
+      ];
+      expect(await history.evaluateAll(cards => cards.map(card => card.getAttribute('href'))))
+        .toEqual(expect.arrayContaining(historySlugs.map(slug => `${release.index}${slug}`)));
+      await expect(page.locator('[data-blog-view="releases"] [data-blog-story]:not([data-blog-category="releases"])')).toHaveCount(0);
       await expect(
-        page.locator(`.previous-release a[href="${release.previous}"]`),
+        page.locator(`[data-blog-view="releases"] a[href="${release.previous}"]`),
       ).toBeVisible();
       const indexLayout = await history.evaluateAll((cards) => ({
         overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
         rows: new Set(cards.map((card) => Math.round(card.getBoundingClientRect().top))).size,
       }));
       expect(indexLayout.overflow).toBeLessThanOrEqual(1);
-      expect(indexLayout.rows).toBe(viewport.name === 'mobile' ? 4 : 1);
+      expect(indexLayout.rows).toBe(await history.count());
 
       await page.goto(release.article);
-      await expect(page.locator('h1')).toContainText('FunClip v2.2.0');
+      await expect(page.locator('h1')).toHaveText(release.language === 'zh'
+        ? '把多人录音变成可剪辑的字幕' : 'Turn a conversation into editable subtitles');
+      await expect(page.locator('article')).toContainText('FunClip v2.2.0');
       await expect(page.getByText('OpenMOSS-Team/MOSS-Transcribe-Diarize', { exact: false }).first()).toBeVisible();
       await expect(page.getByText('/v1/audio/transcriptions', { exact: false }).first()).toBeVisible();
       await expect(page.locator('img[src="/img/funclip-v2-1-0-interface.jpg"]')).toBeVisible();

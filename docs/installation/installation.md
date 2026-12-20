@@ -2,7 +2,11 @@
 
 # Install the Python SDK
 
+> **Only need native Fun-ASR-Nano transcription?** Start with [Transformers 5.17.0](../transformers_native.md). It loads the separate `-hf` checkpoint without the FunASR toolkit. This page covers the `funasr.AutoModel` toolkit path; do not mix dependencies, parameters or output contracts.
+
 Use this guide for `from funasr import AutoModel`. For a packaged C++ service, start with [Docker and runtime images](./docker.md). After installation, continue to the [SDK tutorial](../tutorial/README.md).
+
+To batch Qwen-Audio-Jev decisions with `AutoModelVLLM`, use the [Jev Python 3.12 and vLLM setup](../../examples/qwen_audio_jev/README.md#jev-vllm).
 
 ## 1. Create an isolated environment
 

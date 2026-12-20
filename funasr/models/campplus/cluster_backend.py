@@ -79,7 +79,7 @@ class SpectralCluster:
         else:
             pval = self.pval
 
-        n_elems = int((1 - pval) * A.shape[0])
+        n_elems = max(0, int((1 - pval) * A.shape[0]))
 
         # For each row in a affinity matrix
         for i in range(A.shape[0]):
@@ -104,12 +104,23 @@ class SpectralCluster:
 
     def get_spec_embs(self, L, k_oracle=None):
         """Get spec embs.
-        
+
             Args:
                 L: TODO.
                 k_oracle: TODO.
             """
-        lambdas, eig_vecs = scipy.linalg.eigh(L)
+        # Only the leading eigenpairs are ever used: the speaker count comes
+        # from the gaps between the first ``max_num_spks + 1`` eigenvalues, and
+        # the embedding keeps the first ``num_of_spk`` eigenvectors. Producing
+        # the full spectrum costs O(N^3) and throws all but a handful away.
+        n_eig = self.max_num_spks + 1
+        if k_oracle is not None:
+            n_eig = max(n_eig, int(k_oracle))
+        n_eig = min(n_eig, L.shape[0])
+
+        lambdas, eig_vecs = scipy.linalg.eigh(
+            L, subset_by_index=[0, n_eig - 1]
+        )
 
         if k_oracle is not None:
             num_of_spk = k_oracle
@@ -214,17 +225,24 @@ class ClusterBackend(torch.nn.Module):
         model_config: The model config.
     """
 
-    def __init__(self, merge_thr=0.78):
+    def __init__(self, merge_thr=0.78, max_num_spks=15):
         """Initialize ClusterBackend.
         
             Args:
                 merge_thr: TODO.
+                max_num_spks: Positive upper bound for automatic speaker counting.
             """
         super().__init__()
+        if (
+            isinstance(max_num_spks, bool)
+            or not isinstance(max_num_spks, (int, np.integer))
+            or max_num_spks < 1
+        ):
+            raise ValueError("max_num_spks must be a positive integer")
         self.model_config = {"merge_thr": merge_thr}
         # self.other_config = kwargs
 
-        self.spectral_cluster = SpectralCluster()
+        self.spectral_cluster = SpectralCluster(max_num_spks=max_num_spks)
         self.umap_hdbscan_cluster = UmapHdbscan()
         self.kmeans_cluster = KMeansCluster()
 
@@ -238,10 +256,14 @@ class ClusterBackend(torch.nn.Module):
             """
         k = params["oracle_num"] if "oracle_num" in params else None
         assert len(X.shape) == 2, "modelscope error: the shape of input should be [N, C]"
-        # maj test save X for test
-        # np.save('/tmp/test_X.npy', X)
-        # maj test 这里从20调整为3，认为是3个段以上都可以进行聚类
+        # 调整最小聚类段数为3，使短音频在不指定 preset_spk_num 时也能自动区分说话人
         if X.shape[0] < 3:
+            if k is not None and int(k) > 1 and X.shape[0] > 1:
+                if isinstance(X, torch.Tensor):
+                    X = X.detach().cpu()
+                    if X.dtype == torch.bfloat16:
+                        X = X.float()
+                return self.kmeans_cluster(X, min(int(k), X.shape[0]))
             return np.zeros(X.shape[0], dtype="int")
         if X.shape[0] < 4096:
             # unexpected corner case
@@ -249,12 +271,31 @@ class ClusterBackend(torch.nn.Module):
         elif k is not None:
             labels = self.kmeans_cluster(X, k)
         else:
+            if isinstance(X, torch.Tensor):
+                X = X.detach().cpu().numpy()
             labels = self.umap_hdbscan_cluster(X)
+            labels = self.merge_to_max_spks(labels, X, self.spectral_cluster.max_num_spks)
 
         if k is None and "merge_thr" in self.model_config:
             labels = self.merge_by_cos(labels, X, self.model_config["merge_thr"])
 
         return labels
+
+    def merge_to_max_spks(self, labels, embs, max_num_spks):
+        """Merge closest speaker centroids until the cap is met, preserving noise labels."""
+        labels = labels.copy()
+        embs = np.asarray(embs)
+        while True:
+            speaker_labels = np.unique(labels[labels >= 0])
+            if len(speaker_labels) <= max_num_spks:
+                return labels
+            centers = np.stack([embs[labels == label].mean(0) for label in speaker_labels])
+            affinity = sklearn.metrics.pairwise.cosine_similarity(centers)
+            rows, cols = np.triu_indices(len(speaker_labels), k=1)
+            closest = np.argmax(affinity[rows, cols])
+            keep, remove = speaker_labels[rows[closest]], speaker_labels[cols[closest]]
+            labels[labels == remove] = keep
+            labels[labels > remove] -= 1
 
     def merge_by_cos(self, labels, embs, cos_thr):
         # merge the similar speakers by cosine similarity

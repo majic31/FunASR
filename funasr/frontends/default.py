@@ -233,17 +233,20 @@ class MultiChannelFrontend(nn.Module):
         super().__init__()
         # Deepcopy (In general, dict shouldn't be used as default arg)
         frontend_conf = copy.deepcopy(frontend_conf)
-        if win_length is None and hop_length is None:
-            self.win_length = frame_length * 16
-            self.hop_length = frame_shift * 16
-        elif frame_length is None and frame_shift is None:
-            self.win_length = self.win_length
-            self.hop_length = self.hop_length
+        has_sample_params = win_length is not None and hop_length is not None
+        has_frame_params = frame_length is not None and frame_shift is not None
+        has_any_sample = win_length is not None or hop_length is not None
+        has_any_frame = frame_length is not None or frame_shift is not None
+        if has_frame_params and not has_any_sample:
+            self.win_length = int(frame_length * fs / 1000)
+            self.hop_length = int(frame_shift * fs / 1000)
+        elif has_sample_params and not has_any_frame:
+            self.win_length = win_length
+            self.hop_length = hop_length
         else:
-            logging.error(
-                "Only one of (win_length, hop_length) and (frame_length, frame_shift)" "can be set."
+            raise ValueError(
+                "Set either (win_length, hop_length) or (frame_length, frame_shift)."
             )
-            exit(1)
 
         if apply_stft:
             self.stft = Stft(
@@ -341,9 +344,12 @@ class MultiChannelFrontend(nn.Module):
                 bt = input_feats.size(0)
                 channel_size = input_feats.size(2)
                 input_feats = (
-                    input_feats.transpose(1, 2).reshape(bt * channel_size, -1, 80).contiguous()
+                    input_feats.transpose(1, 2)
+                    .reshape(bt * channel_size, -1, input_feats.size(-1))
+                    .contiguous()
                 )
-                feats_lens = feats_lens.repeat(1, channel_size).squeeze()
+                if feats_lens is not None:
+                    feats_lens = feats_lens.repeat_interleave(channel_size)
             else:
                 channel_size = 1
             return input_feats, feats_lens, channel_size
@@ -394,23 +400,25 @@ class MultiChannelFrontend(nn.Module):
                 cmvn_file: TODO.
             """
         with open(cmvn_file, "r", encoding="utf-8") as f:
-            lines = f.readlines()
+            lines = [line for line in f.readlines() if line.split()]
         means_list = []
         vars_list = []
         for i in range(len(lines)):
             line_item = lines[i].split()
             if line_item[0] == "<AddShift>":
-                line_item = lines[i + 1].split()
-                if line_item[0] == "<LearnRateCoef>":
+                line_item = lines[i + 1].split() if i + 1 < len(lines) else []
+                if line_item and line_item[0] == "<LearnRateCoef>":
                     add_shift_line = line_item[3 : (len(line_item) - 1)]
                     means_list = list(add_shift_line)
                     continue
             elif line_item[0] == "<Rescale>":
-                line_item = lines[i + 1].split()
-                if line_item[0] == "<LearnRateCoef>":
+                line_item = lines[i + 1].split() if i + 1 < len(lines) else []
+                if line_item and line_item[0] == "<LearnRateCoef>":
                     rescale_line = line_item[3 : (len(line_item) - 1)]
                     vars_list = list(rescale_line)
                     continue
-        means = np.array(means_list).astype(np.float)
-        vars = np.array(vars_list).astype(np.float)
+        if not means_list or not vars_list:
+            raise ValueError(f"No <AddShift>/<Rescale> statistics found in cmvn file: {cmvn_file}")
+        means = np.array(means_list).astype(np.float64)
+        vars = np.array(vars_list).astype(np.float64)
         return means, vars

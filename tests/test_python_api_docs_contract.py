@@ -1,10 +1,15 @@
 """Lightweight documentation contracts; no SDK import, network, or model weights."""
 
 import ast
+from contextlib import redirect_stderr
+import io
 from pathlib import Path
 import re
+import sys
+from tempfile import TemporaryDirectory
 import types
 import unittest
+from unittest.mock import Mock, patch
 from urllib.parse import unquote, urlsplit
 
 
@@ -46,7 +51,7 @@ class PythonApiDocsContract(unittest.TestCase):
             "funasr/models/paraformer_streaming/model.py")))
         for path in DOCS:
             blocks = python_blocks(path)
-            self.assertEqual(len(blocks), 3, path.name)
+            self.assertEqual(len(blocks), 6, path.name)
             for index, block in enumerate(blocks):
                 with self.subTest(doc=path.name, block=index):
                     compile(block, str(path), "exec")
@@ -62,6 +67,64 @@ class PythonApiDocsContract(unittest.TestCase):
 
     def test_translations_keep_identical_executable_examples(self):
         self.assertEqual(python_blocks(DOCS[0]), python_blocks(DOCS[1]))
+
+    def test_speaker_example_passes_count_only_to_generate(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            audio = root / "call.wav"
+            audio.touch()
+            args = ["speakers.py", *([str(root)] * 4), str(audio)]
+            for path in DOCS:
+                block, = [s for s in python_blocks(path) if "spk_model=" in s]
+                for extra, count in [([], None), (["--speakers", "2"], 2), (["--speakers", "0"], 0)]:
+                    model = Mock()
+                    model.return_value.generate.return_value = []
+                    sdk = types.SimpleNamespace(AutoModel=model)
+                    with self.subTest(doc=path.name, args=extra), patch.object(sys, "argv", args + extra), \
+                            patch.dict(sys.modules, {"funasr": sdk}), redirect_stderr(io.StringIO()):
+                        if count == 0:
+                            with self.assertRaises(SystemExit) as error:
+                                exec(block, {})
+                            self.assertEqual(error.exception.code, 2)
+                            model.assert_not_called()
+                            continue
+                        exec(block, {})
+                        self.assertEqual(model.call_args.kwargs["max_num_spks"], 5)
+                        self.assertNotIn("preset_spk_num", model.call_args.kwargs)
+                        model.return_value.generate.assert_called_once_with(
+                            input=str(audio), return_spk_res=True, preset_spk_num=count)
+
+    def alignment_helper(self, path):
+        blocks = [block for block in python_blocks(path)
+                  if "def sensevoice_word_intervals(" in block]
+        self.assertEqual(len(blocks), 1, path.name)
+        namespace = {}
+        exec(compile(blocks[0], str(path), "exec"), namespace)
+        return namespace["sensevoice_word_intervals"]
+
+    def test_sensevoice_example_pairs_words_not_display_characters(self):
+        # SenseVoice215: display characters are not the alignment units.
+        result = {"text": "<|en|>hello world", "words": ["hello", "world"],
+                  "timestamp": [[0, 500], [700, 1000]]}
+        for path in DOCS:
+            with self.subTest(doc=path.name):
+                helper = self.alignment_helper(path)
+                self.assertEqual(helper(result), [
+                    {"word": "hello", "start_ms": 0, "end_ms": 500},
+                    {"word": "world", "start_ms": 700, "end_ms": 1000},
+                ])
+                self.assertEqual(helper({"words": [], "timestamp": []}), [])
+                self.assertEqual(result["words"], ["hello", "world"])
+
+    def test_sensevoice_example_rejects_missing_or_truncated_alignment(self):
+        for path in DOCS:
+            helper = self.alignment_helper(path)
+            for result in ({"text": ""}, {"words": [], "timestamp": None},
+                           {"words": ["hello"], "timestamp": []},
+                           {"words": [], "timestamp": [[0, 500]]}):
+                with self.subTest(doc=path.name, result=result):
+                    with self.assertRaises(ValueError):
+                        helper(result)
 
     def test_local_links_resolve_without_repository_scan(self):
         for path in DOCS:
@@ -92,7 +155,7 @@ class PythonApiDocsContract(unittest.TestCase):
             "disable_update": False, "disable_pbar": False,
             "batch_size": 1, "batch_size_s": 300,
             "batch_size_threshold_s": 60, "merge_vad": False,
-            "merge_length_s": 15, "spk_mode": "punc_segment",
+            "merge_length_s": 15, "spk_mode": "punc_segment", "max_num_spks": 15,
             "return_spk_res": True, "return_spk_center": False,
             "preset_spk_num": None, "sentence_timestamp": False,
             "return_raw_text": False,

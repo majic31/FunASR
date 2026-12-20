@@ -27,13 +27,31 @@
 
 ---
 
+## What's new
+
+- **New model: Qwen-Audio-Jev.** Which instrument is playing? Give Jev a clip and a set of options; it returns a decision, not a transcript. [Try Tiny from source](./examples/qwen_audio_jev/README.md) · [Listen to examples](https://qwenaudio.github.io/qwen-audio-jev/#demos)
+- **MOSS-Transcribe-Diarize** returns a transcript, timestamps and anonymous speaker labels together for long recordings. [Deployment guide](./docs/moss_transcribe_diarize.md)
+- **Fun-ASR-Nano in Transformers:** transcribe locally using the native Hugging Face checkpoint. [Quick start](./docs/transformers_native.md)
+
+[Full release notes](https://github.com/modelscope/FunASR/releases)
+
+---
+
 ## Quick Start
+
+Found FunASR useful? [Star the project](https://github.com/modelscope/FunASR) so more builders can find it.
+
+### Native Transformers
+
+For Fun-ASR-Nano transcription with the Hugging Face API, start with the [Transformers 5.17.0 CPU quickstart](./docs/transformers_native.md). No FunASR toolkit or remote Python code is needed.
+
+[Space](https://huggingface.co/spaces/FunAudioLLM/Fun-ASR-Nano) · [Notebook](https://colab.research.google.com/github/QwenAudio/Fun-ASR/blob/main/examples/colab/fun_asr_nano_transformers.ipynb) · [Python / batch examples](https://github.com/QwenAudio/Fun-ASR/tree/main/examples/transformers)
+
+### FunASR toolkit and pipelines
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/modelscope/FunASR/blob/main/examples/colab/funasr_quickstart.ipynb)
 
 No local setup? Open the [Colab quickstart](./examples/colab/) to transcribe a public sample or upload your own audio in a browser.
-
-Found FunASR useful? [Star the project](https://github.com/modelscope/FunASR) so more builders can find it.
 
 ```bash
 # CPU-only installs can use the default PyPI wheels.
@@ -55,7 +73,7 @@ PY
 Only use `device="cuda"` when this prints `True`; otherwise use `device="cpu"`
 or reinstall PyTorch with the correct CUDA wheel.
 
-**Flagship model — Fun-ASR-Nano** (LLM-ASR for Chinese, English, and Japanese, plus Chinese dialect groups and regional accents; needs a GPU):
+**FunASR toolkit GPU example: Fun-ASR-Nano** (Chinese, English, Japanese, and Chinese dialect groups and regional accents; the separate native Transformers CPU path is linked above):
 
 ```python
 from funasr import AutoModel
@@ -117,7 +135,7 @@ results = model.generate(["audio1.wav", "audio2.wav"], language="auto")
 >
 > **Use with AI agents:** [MCP Server](examples/mcp_server/) for Claude/Cursor · [OpenAI API](examples/openai_api/) for LangChain/Dify/AutoGen
 >
-> **Use with voice agents:** [OpenClaw realtime plugin](integrations/openclaw/) for self-hosted Talk and Voice Call transcription
+> **Use with voice agents:** [OpenClaw realtime plugin](integrations/openclaw/#compatibility) (experimental; requires an unmerged upstream SDK patch) · [Hugging Face speech-to-speech with SenseVoice](./docs/community_projects.md#speech-to-speech) (merged source checkout; not in v1.0.0)
 
 ### Why FunASR?
 
@@ -126,6 +144,7 @@ Support in one model or adapter does not imply support in every serving backend.
 
 | Task | Checkpoint or pipeline | Runtime entrypoint | Important limitation |
 |---|---|---|---|
+| Answer a predefined question about a clip | Qwen-Audio-Jev / Jev-Tiny | [Local Python SDK (Tiny on CPU, either model on CUDA)](./examples/qwen_audio_jev/README.md) · [Batch decisions with vLLM](./examples/qwen_audio_jev/README.md#jev-vllm) | Returns a decision rather than words or timestamps. |
 | File transcription with emotion/event tags | SenseVoiceSmall | Python `AutoModel`, CPU or GPU | Five-language checkpoint; tags do not identify speakers. |
 | LLM-based file transcription | Fun-ASR-Nano | `AutoModel`; split-engine `AutoModelVLLM` for the documented GPU path | Base Nano covers zh/en/ja and Chinese dialects/accents; timestamp support depends on checkpoint and path. |
 | Broader multilingual transcription | Fun-ASR-MLT-Nano | Python `AutoModel` | Separate 31-language checkpoint; do not transfer its coverage to base Nano. |
@@ -145,8 +164,10 @@ Trying FunASR for the first time? Use the [Colab quickstart](./examples/colab/) 
 ## Installation
 
 ```bash
-pip install funasr
+python -m pip install -U "funasr==1.4.29"
 ```
+
+[Package release notes](https://github.com/modelscope/FunASR/releases/tag/v1.4.29)
 
 <details><summary>From source / Requirements</summary>
 
@@ -169,7 +190,9 @@ known-person identification. Model licenses are separate from the toolkit's MIT 
 
 | Model | Task | Languages | Params | Links |
 |-------|------|-----------|--------|-------|
-| **Fun-ASR-Nano** | ASR | zh/en/ja + Chinese dialects and accents | 800M | [⭐](https://www.modelscope.cn/models/FunAudioLLM/Fun-ASR-Nano-2512) [🤗](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512) [GGUF](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-GGUF) |
+| **Qwen-Audio-3.1-Jev** | Audio decisions: choose, judge or score a clip | — | ≈ 636M encoder + 35B MoE language model | [HF](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev) · [ModelScope](https://modelscope.cn/models/FunAudioLLM/Qwen-Audio-3.1-Jev) |
+| **Qwen-Audio-3.1-Jev-Tiny** | Start with Tiny; also supports decisions every 160 ms on a file | — | ≈ 160M encoder + 0.8B dense language model | [HF](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) · [ModelScope](https://modelscope.cn/models/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) |
+| **Fun-ASR-Nano** | ASR | zh/en/ja + Chinese dialects and accents | 800M | [⭐](https://www.modelscope.cn/models/FunAudioLLM/Fun-ASR-Nano-2512) [HF / Transformers](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512-hf) · [HF / FunASR](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512) [GGUF](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-GGUF) |
 | **Fun-ASR-MLT-Nano** | ASR | 31 languages | 800M | [⭐](https://www.modelscope.cn/models/FunAudioLLM/Fun-ASR-MLT-Nano-2512) [🤗](https://huggingface.co/FunAudioLLM/Fun-ASR-MLT-Nano-2512) |
 | **SenseVoiceSmall** | ASR + emotion + events | zh/en/ja/ko/yue | 234M | [⭐](https://www.modelscope.cn/models/iic/SenseVoiceSmall) [🤗](https://huggingface.co/FunAudioLLM/SenseVoiceSmall) [GGUF](https://huggingface.co/FunAudioLLM/SenseVoiceSmall-GGUF) [paper](https://arxiv.org/abs/2407.04051) |
 | **MOSS-Transcribe-Diarize** | Third-party OpenMOSS: offline ASR + timestamps + anonymous speakers | See official card | See official card | [🤗](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) [guide](./docs/moss_transcribe_diarize.md) |
@@ -187,6 +210,8 @@ known-person identification. Model licenses are separate from the toolkit's MIT 
 ---
 
 ## Usage
+
+Need a label rather than a transcript? [Identify an instrument with Qwen-Audio-Jev](./examples/qwen_audio_jev/README.md) and get a local JSON decision. For your own labels, [fine-tune Jev with FunASR](./examples/qwen_audio_jev/finetune/README.md).
 
 > [Python tutorial](./docs/tutorial/README.md) · [SDK parameters and outputs](./docs/python_api.md) · [Training](./docs/training.md) · [Model registration](./docs/model_registration.md)
 
@@ -350,16 +375,6 @@ to compare checkpoint/revision, audio set, hardware, batching, warmup, timing
 scope, and CER/WER. Offline throughput is not streaming latency. The
 [migration benchmark example](./examples/migration/) helps measure your own
 recordings with the same evaluation scope.
-
----
-
-## What's new
-
-- **MOSS-Transcribe-Diarize** brings long-form ASR, timestamps, and anonymous speaker labels to FunASR services, Docker, Kubernetes, vLLM/SGLang workflows, and FunClip. [Deploy MOSS ->](./docs/moss_transcribe_diarize.md)
-- **FunASR 1.4.14** completes MOSS service and Model Zoo discovery, and improves realtime serving stability while retaining the NumPy ABI safeguard. Install with `python -m pip install -U "funasr==1.4.14"`. [Release ->](https://github.com/modelscope/FunASR/releases/tag/v1.4.14)
-- **Production deployment** now includes faster, more resilient realtime serving and verified llama.cpp archives for ten Linux, macOS, and Windows targets. [GPU services ->](./docs/vllm_guide.md) · [CPU/edge packages ->](https://www.funasr.com/en/deploy/llama-cpp.html)
-
-> See [GitHub Releases](https://github.com/modelscope/FunASR/releases) for the complete changelog and downloadable assets.
 
 ---
 

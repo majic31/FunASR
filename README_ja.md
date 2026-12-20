@@ -26,9 +26,27 @@
 
 ---
 
+## 最新情報
+
+- **新モデル Qwen-Audio-Jev：** この録音ではどの楽器が鳴っている？ 音声と選択肢を渡すと、文字起こしではなく該当する項目を返します。 [ソース版で Tiny を試す（英語）](./examples/qwen_audio_jev/README.md) · [音声デモ](https://qwenaudio.github.io/qwen-audio-jev/#demos)
+- **MOSS-Transcribe-Diarize：** 長い録音から文字起こし、タイムスタンプ、匿名の話者ラベルをまとめて取得できます。 [導入ガイド（英語）](./docs/moss_transcribe_diarize.md)
+- **Fun-ASR-Nano が Transformers に対応：** Hugging Face のネイティブ重みでローカルの音声を文字起こしできます。 [使い方（英語）](./docs/transformers_native.md)
+
+[リリース履歴](https://github.com/modelscope/FunASR/releases)
+
+---
+
 <a name="クイックスタート"></a>
 
 ## クイックスタート
+
+### ネイティブ Transformers
+
+Hugging Face API で Fun-ASR-Nano を使う場合は [Transformers 5.17.0 CPU ガイド（英語）](./docs/transformers_native.md) から開始できます。FunASR toolkit とリモート Python コードは不要です。
+
+[Space](https://huggingface.co/spaces/FunAudioLLM/Fun-ASR-Nano) · [Notebook](https://colab.research.google.com/github/QwenAudio/Fun-ASR/blob/main/examples/colab/fun_asr_nano_transformers.ipynb) · [Python / batch examples](https://github.com/QwenAudio/Fun-ASR/tree/main/examples/transformers)
+
+### FunASR toolkit とパイプライン
 
 ```bash
 python -m pip install torch torchaudio
@@ -73,6 +91,7 @@ FunASR はツールキットです。タスク、checkpoint、ランタイムを
 
 | タスク | Checkpoint またはパイプライン | ランタイムの入口 | 主な制約 |
 |---|---|---|---|
+| 録音に関する所定の質問に答える | Qwen-Audio-Jev / Jev-Tiny | [ローカル Python SDK（CPU は Tiny のみ、CUDA は両モデル）](./examples/qwen_audio_jev/README.md) · [vLLM バッチ推論（英語）](./examples/qwen_audio_jev/README.md#jev-vllm) | 判定結果を返します。文字起こしやタイムスタンプは返しません。 |
 | ファイル認識と感情・イベントタグ | SenseVoiceSmall | Python `AutoModel`、CPU または GPU | 5言語の checkpoint。タグは話者の身元を示しません。 |
 | LLM によるファイル認識 | Fun-ASR-Nano | `AutoModel`、または文書化された GPU 分離エンジン `AutoModelVLLM` | 基本 Nano は中・英・日と中国語方言・アクセント。timestamp は checkpoint と経路に依存します。 |
 | より多くの言語のファイル認識 | Fun-ASR-MLT-Nano | Python `AutoModel` | 独立した31言語 checkpoint。その対応言語を基本 Nano に当てはめないでください。 |
@@ -101,21 +120,13 @@ CER/WER をそろえて比較してください。オフラインのスループ
 
 ---
 
-## 最新情報
-
-- **MOSS-Transcribe-Diarize** を FunASR service、Docker、Kubernetes、vLLM/SGLang workflow、FunClip に統合し、長時間 ASR、timestamp、匿名 speaker label を一度に処理できます。[MOSS をデプロイ ->](./docs/moss_transcribe_diarize.md)
-- **FunASR 1.4.14** は MOSS の service / Model Zoo 導線を完成させ、realtime serving の安定性を改善しつつ NumPy ABI 保護を維持します。`python -m pip install -U "funasr==1.4.14"`。[Release ->](https://github.com/modelscope/FunASR/releases/tag/v1.4.14)
-- **Production deployment** に、より高速で安定した realtime serving と、Linux、macOS、Windows の 10 target 向け llama.cpp package を追加しました。[GPU service ->](./docs/vllm_guide.md) · [CPU / edge package ->](https://www.funasr.com/en/deploy/llama-cpp.html) · [v0.2.6 binaries ->](https://github.com/modelscope/FunASR/releases/tag/runtime-llamacpp-v0.2.6)
-
-> 完全な変更履歴と download asset は [GitHub Releases](https://github.com/modelscope/FunASR/releases) を参照してください。
-
----
-
 ## インストール
 
 ```bash
-pip install funasr
+python -m pip install -U "funasr==1.4.29"
 ```
+
+[パッケージのリリースノート](https://github.com/modelscope/FunASR/releases/tag/v1.4.29)
 
 要件：Python ≥ 3.8、PyTorch ≥ 1.13、torchaudio
 
@@ -132,7 +143,9 @@ FunASR はアダプターを提供します。統合経路はオフラインで�
 
 | モデル | タスク | 言語 | パラメータ | リンク |
 |--------|--------|------|-----------|--------|
-| **Fun-ASR-Nano** | 認識 | 中/英/日 + 中国語方言 | 800M | [⭐](https://www.modelscope.cn/models/FunAudioLLM/Fun-ASR-Nano-2512) [🤗](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512) [GGUF](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-GGUF) |
+| **Qwen-Audio-3.1-Jev** | 音声の選択問題・二択判定・段階評価 | — | ≈ 636M エンコーダー + 35B MoE 言語モデル | [HF](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev) · [ModelScope](https://modelscope.cn/models/FunAudioLLM/Qwen-Audio-3.1-Jev) |
+| **Qwen-Audio-3.1-Jev-Tiny** | 最初の試用向け。ファイル上で 160 ms ごとの判定にも対応 | — | ≈ 160M エンコーダー + 0.8B 密な言語モデル | [HF](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) · [ModelScope](https://modelscope.cn/models/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) |
+| **Fun-ASR-Nano** | 認識 | 中/英/日 + 中国語方言 | 800M | [⭐](https://www.modelscope.cn/models/FunAudioLLM/Fun-ASR-Nano-2512) [HF / Transformers](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512-hf) · [HF / FunASR](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512) [GGUF](https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-GGUF) |
 | **Fun-ASR-MLT-Nano** | 認識 | 31言語 | 800M | [⭐](https://www.modelscope.cn/models/FunAudioLLM/Fun-ASR-MLT-Nano-2512) [🤗](https://huggingface.co/FunAudioLLM/Fun-ASR-MLT-Nano-2512) |
 | **SenseVoiceSmall** | 認識 + 感情 + イベント | 中/英/日/韓/粤 | 234M | [⭐](https://www.modelscope.cn/models/iic/SenseVoiceSmall) [🤗](https://huggingface.co/FunAudioLLM/SenseVoiceSmall) [GGUF](https://huggingface.co/FunAudioLLM/SenseVoiceSmall-GGUF) |
 | **MOSS-Transcribe-Diarize** | 第三者 OpenMOSS：オフライン認識 + タイムスタンプ + 匿名話者 | 公式モデルカードを参照 | 公式モデルカードを参照 | [🤗](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) [ガイド](./docs/moss_transcribe_diarize.md) |

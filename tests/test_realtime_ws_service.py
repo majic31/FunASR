@@ -119,6 +119,17 @@ def test_cli_defaults_disable_speaker_and_bound_partial_window():
     assert args.log_decode_profile is False
     assert args.vad_device == "cpu"
     assert args.vad_ncpu == 1
+    assert args.hf_overrides is None
+
+
+def test_cli_accepts_hf_overrides_json_object():
+    module = load_service_module()
+
+    args = module.build_arg_parser().parse_args(
+        ["--hf-overrides", '{"architectures":["FunASRForCausalLM"]}']
+    )
+
+    assert args.hf_overrides == {"architectures": ["FunASRForCausalLM"]}
 
 
 def test_cli_accepts_client_endpoint_mode():
@@ -691,6 +702,61 @@ def test_long_segment_can_recover_the_best_earlier_partial():
         final,
         [2920, 14420],
         decode_succeeded=True,
+    )
+
+    assert text == best_partial
+
+
+def test_long_segment_recovers_from_merged_window_history_when_final_is_short():
+    module = load_service_module()
+    session = module.RealtimeASRSession(
+        FixedTextEngine(""),
+        {},
+        ControllableVad(),
+        sample_rate=16000,
+        chunk_ms=960,
+        partial_window_sec=8.0,
+    )
+    session.total_samples = 8000 * 16
+    session._record_partial_text(
+        "今天会议讨论项目进度以及后续计划安排", start_ms=0
+    )
+    session.total_samples = 12000 * 16
+    session._record_partial_text(
+        "后续计划安排需要各部门继续确认资源", start_ms=4000
+    )
+    session.total_samples = 16000 * 16
+    session._record_partial_text(
+        "继续确认资源之后再安排下周执行时间", start_ms=8000
+    )
+
+    text = session._reconcile_completed_segment_text(
+        "今天会议", [0, 16000], decode_succeeded=True
+    )
+
+    assert text == (
+        "今天会议讨论项目进度以及后续计划安排"
+        "需要各部门继续确认资源之后再安排下周执行时间"
+    )
+
+
+def test_unaligned_merged_history_does_not_shadow_valid_best_partial():
+    module = load_service_module()
+    best_partial = (
+        "哇，不好意思，上午高雄交通比较混乱一点，我们不晓得我们有点。"
+        "哎，O K O K，好嘞，胡总各位长官。"
+    )
+    session = make_reported_long_segment_reconciliation_session(
+        module, best_partial, partial_end_ms=13500
+    )
+    session.segment_partial_text = best_partial + "这段更长但没有覆盖语音段起点"
+    session.segment_partial_start_ms = 4000
+    session.segment_partial_end_ms = 13500
+    session.segment_partial_observation_count = 4
+    session.segment_partial_stable_count = 1
+
+    text = session._reconcile_completed_segment_text(
+        "哇，嘿", [2920, 14000], decode_succeeded=True
     )
 
     assert text == best_partial
@@ -1749,6 +1815,39 @@ def test_load_models_reads_postprocess_hotword_file(monkeypatch, tmp_path):
         "return_postprocess_hotword_matches": True,
     }
     assert auto_model_calls == []
+
+
+def test_load_models_forwards_hf_overrides_to_vllm(monkeypatch):
+    module = load_service_module()
+    module._vllm_engine = None
+    module._asr_kwargs = None
+    module._vad_model = None
+    module._spk_model = None
+    vllm_calls = []
+
+    import funasr
+
+    monkeypatch.setattr(funasr, "AutoModel", lambda *args, **kwargs: object())
+    vllm_stub = types.ModuleType("funasr.auto.auto_model_vllm")
+    vllm_stub.AutoModelVLLM = (
+        lambda **kwargs: vllm_calls.append(kwargs) or object()
+    )
+    monkeypatch.setitem(sys.modules, "funasr.auto.auto_model_vllm", vllm_stub)
+
+    args = module.build_arg_parser().parse_args(
+        [
+            "--endpoint-mode",
+            "client",
+            "--hf-overrides",
+            '{"architectures":["FunASRForCausalLM"]}',
+        ]
+    )
+
+    module.load_models(args)
+
+    assert vllm_calls[0]["vllm_kwargs"] == {
+        "hf_overrides": {"architectures": ["FunASRForCausalLM"]}
+    }
 
 
 def test_two_hour_session_keeps_audio_bounded_and_duration_absolute():

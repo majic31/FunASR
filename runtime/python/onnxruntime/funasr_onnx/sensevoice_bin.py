@@ -9,6 +9,7 @@ import numpy as np
 from pathlib import Path
 from typing import List, Union, Tuple
 
+from ._export import load_auto_model
 from .utils.utils import (
     CharTokenizer,
     Hypothesis,
@@ -64,12 +65,7 @@ class SenseVoiceSmall:
             model_file = os.path.join(model_dir, "model_quant.onnx")
         if not os.path.exists(model_file):
             print(".onnx does not exist, begin to export onnx")
-            try:
-                from funasr import AutoModel
-            except ImportError as e:
-                raise ImportError(
-                    "You are exporting onnx, please install funasr and try it again. To install funasr, you could:\n" "\npip3 install -U funasr\n" "For the users in China, you could install with the command:\n" "\npip3 install -U funasr -i https://mirror.sjtu.edu.cn/pypi/web/simple"
-                ) from e
+            AutoModel = load_auto_model()
 
             model = AutoModel(model=model_dir)
             model_dir = model.export(type="onnx", quantize=quantize, **kwargs)
@@ -203,24 +199,7 @@ class SenseVoiceSmall:
         return asr_res
 
     def load_data(self, wav_content: Union[str, np.ndarray, List[str]], fs: int = None) -> List:
-        
-        def convert_to_wav(input_path, output_path):
-            from pydub import AudioSegment
-            try:
-                audio = AudioSegment.from_mp3(input_path)
-                audio.export(output_path, format="wav")
-                print("音频文件为mp3格式，已转换为wav格式")
-                
-            except Exception as e:
-                print(f"转换失败:{e}")
-
         def load_wav(path: str) -> np.ndarray:
-            if not path.lower().endswith('.wav'):
-                import os
-                input_path = path
-                path = os.path.splitext(path)[0]+'.wav'
-                convert_to_wav(input_path,path) #将mp3格式转换成wav格式
-
             waveform, _ = librosa.load(path, sr=fs)
             return waveform
 

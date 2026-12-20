@@ -12,10 +12,12 @@ requirements = {
     "install": [
         # Core
         "scipy>=1.4.1",
+        "threadpoolctl>=3.0.0",
         "librosa",
         "soundfile>=0.12.1",
-        # Keep the scientific stack ABI-compatible with the supported SciPy wheels.
-        "numpy<2",
+        # numpy 2.x is supported; deprecated aliases (np.float, np.int) were
+        # removed from call sites so the package imports and runs on both 1.x and 2.x.
+        "numpy",
         "PyYAML>=5.1.2",
         "tqdm",
         "requests",
@@ -71,6 +73,8 @@ requirements = {
         "pytest-runner",
     ],
     "test": [
+        "build",
+        "readme-renderer[md]",
         "pytest>=3.3.0",
         "pytest-timeouts>=1.2.1",
         "pytest-pythonpath>=0.7.3",
@@ -119,6 +123,9 @@ dirname = os.path.dirname(__file__)
 version_file = os.path.join(dirname, "funasr", "version.txt")
 with open(version_file, "r") as f:
     version = f.read().strip()
+with open(os.path.join(dirname, "docs", "pypi-description.md.in"), encoding="utf-8") as f:
+    description = f.read().replace("@DOCS@", f"https://github.com/modelscope/FunASR/blob/v{version}")
+    description = description.replace("@VERSION@", version)
 setup(
     name="funasr",
     version=version,
@@ -145,10 +152,11 @@ setup(
         "Documentation": "https://modelscope.github.io/FunASR/",
         "Bug Tracker": "https://github.com/modelscope/FunASR/issues",
     },
-    long_description=open(os.path.join(dirname, "README.md"), encoding="utf-8").read(),
+    long_description=description,
     long_description_content_type="text/markdown",
     license="The MIT License",
     packages=find_packages(include=["funasr*"]),
+    py_modules=["funasr_jev_vllm_plugin"],
     package_data={
         "funasr": [
             "version.txt",
@@ -184,6 +192,9 @@ setup(
         "Topic :: Software Development :: Libraries :: Python Modules",
     ],
     entry_points={
+        "vllm.general_plugins": [
+            "funasr_jev = funasr_jev_vllm_plugin:register_jev_vllm_text",
+        ],
         "console_scripts": [
             "funasr = funasr.cli:main",
             "funasr-hydra = funasr.bin.inference:main_hydra",

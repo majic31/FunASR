@@ -9,6 +9,11 @@ Python build; no browser framework or runtime application server is required.
 - Repository `docs/`, `model_zoo/`, `runtime/` and `examples/openai_api/`
   Markdown listed in the catalogue: documentation body, shared with GitHub readers.
 - `data/deployments.json`: versions, hardware, evidence and operational limits.
+- `data/blog.json`: bilingual editorial titles, categories and the five-story
+  homepage selection. `blog.py` validates complete article coverage and renders
+  reading categories, archive and release history through `templates/blog.html`.
+  Published blog indexes are generated; the old `legacy/blog/index.html` and
+  English counterpart remain historical snapshots, not the live ordering source.
 - `templates/`: generated homepage, deployment manuals and documentation shell.
 - `assets/css/experience.css`: shared product and legacy reading experience.
 - `legacy/`: preserved public routes, content and demo assets. Do not delete or
@@ -16,8 +21,8 @@ Python build; no browser framework or runtime application server is required.
 - Repository `gh-pages-output/index.html` and `zh/index.html`: GitHub Pages entry
   points. Their existing API/tutorial routes remain available.
 - `export_docs.py`: generates established GitHub Pages guide URLs from the same
-  rendered sources, with canonical navigation to www.funasr.com and a local copy
-  of the fingerprinted assets so publication does not depend on cross-host timing.
+  rendered sources. Links between mirrored guides and their assets stay on GitHub
+  Pages. Other product links open www.funasr.com.
 - Repository `scripts/gen_api_docs.py`: extracts the separate API reference from
   Python source; `gh-pages-output/api-reference.css` owns its responsive layout.
 

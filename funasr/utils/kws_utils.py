@@ -117,6 +117,11 @@ class KwsCtcPrefixDecoder():
         keywords_list = self.keywords_str.strip().replace(' ', '').split(',')
         for keyword in keywords_list:
             strs, indexs = query_token_set(keyword, token_table, seg_dict)
+            if len(indexs) == 0:
+                # An empty entry (e.g. from a trailing comma) would match every
+                # hypothesis, so skip it instead of reporting a false detection.
+                logging.warning(f"Skipping keyword {keyword!r}: it has no tokens to match.")
+                continue
             self.keywords_token[keyword] = {}
             self.keywords_token[keyword]['token_id'] = indexs
             self.keywords_token[keyword]['token_str'] = ''.join('%s ' % str(i) for i in indexs)
@@ -191,8 +196,7 @@ class KwsCtcPrefixDecoder():
                             n_pnb = n_pnb + pnb * ps
                             nodes = cur_nodes.copy()
                             if ps > nodes[-1]['prob']:  # update frame and prob
-                                nodes[-1]['prob'] = ps
-                                nodes[-1]['frame'] = t
+                                nodes[-1] = dict(nodes[-1], prob=ps, frame=t)
                             next_hyps[prefix] = (n_pb, n_pnb, nodes)
 
                         if not math.isclose(pb, 0.0, abs_tol=0.000001):
@@ -209,8 +213,7 @@ class KwsCtcPrefixDecoder():
                         n_pb, n_pnb, nodes = next_hyps[n_prefix]
                         if nodes:
                             if ps > nodes[-1]['prob']:  # update frame and prob
-                                nodes[-1]['prob'] = ps
-                                nodes[-1]['frame'] = t
+                                nodes[-1] = dict(nodes[-1], prob=ps, frame=t)
                         else:
                             nodes = cur_nodes.copy()
                             nodes.append(dict(token=s, frame=t,

@@ -6,6 +6,27 @@
 
 这些集成由社区项目维护，其发布节奏、硬件支持和 API 稳定性由上游项目决定，不属于 FunASR 维护者的兼容性承诺。
 
+<a id="speech-to-speech"></a>
+## Hugging Face speech-to-speech：SenseVoice
+
+原生 SenseVoiceSmall 后端已于 2026-09-29（UTC）通过 [#319](https://github.com/huggingface/speech-to-speech/pull/319) 合入上游。它通过 FunASR 转写 VAD 分段，使用 Hugging Face checkpoint `FunAudioLLM/SenseVoiceSmall`，并输出流水线的 progressive/final 转写事件。这些事件不代表离线 checkpoint 具备分块流式 ASR 能力。该 checkpoint 支持普通话、粤语、英语、日语和韩语。
+
+**源码安装，核验日期 2026-09-30：** 已发布的 [v1.0.0](https://github.com/huggingface/speech-to-speech/releases/tag/v1.0.0) 尚未包含此后端。请使用下面已合入的源码提交，不要用 `pip install speech-to-speech==1.0.0` 代替。先按上游的[平台与环境配置](https://github.com/huggingface/speech-to-speech/blob/9e2ed1099190a4e4bc8a972b4a3488949ff1b9f6/README.md)准备环境；需要 Python 3.10+。
+
+```bash
+git clone https://github.com/huggingface/speech-to-speech.git
+cd speech-to-speech
+git checkout --detach 9e2ed1099190a4e4bc8a972b4a3488949ff1b9f6
+python -m pip install -e ".[sensevoice]"
+speech-to-speech serve --stt sense-voice \
+  --sense_voice_stt_device cpu \
+  --sense_voice_stt_model_name FunAudioLLM/SenseVoiceSmall --help
+```
+
+最后一条命令只查看 CLI 选项，不启动真实模型对话。按上游指南配置 LLM 与 TTS 后，把这些 SenseVoice 参数（去掉 `--help`）加入自己的 `serve` 或 `local` 命令。这里显式选择 CPU，不假定已安装兼容 CUDA 环境；首次实际运行会下载未缓存的模型文件。
+
+本地 STT 不等于整条语音 Agent 流水线都离线：LLM/TTS 后端及网络、API key 要求需要单独配置。上游 `--log_transcripts` 控制应用日志，不控制终端对话显示；终端输出仍可能包含转写文本。实现边界见固定版本的 [handler](https://github.com/huggingface/speech-to-speech/blob/9e2ed1099190a4e4bc8a972b4a3488949ff1b9f6/src/speech_to_speech/STT/sense_voice_handler.py) 和[日志契约](https://github.com/huggingface/speech-to-speech/blob/9e2ed1099190a4e4bc8a972b4a3488949ff1b9f6/src/speech_to_speech/pipeline/transcript_logging.py)。本条目不宣称完成了新的模型、GPU 或完整语音对话验证。
+
 ## 语音 Agent 与应用
 
 | 项目 | 已集成能力 | 从这里开始 |
@@ -25,8 +46,8 @@
 | [Stet](https://github.com/DengNaichen/Stet) | macOS 本地听写应用，内置 in-process Fun-ASR Nano 引擎；其 universal static runtime 源自 FunASR `llama.cpp` 路径，并通过 Settings 管理 encoder、decoder、VAD 下载，支持 runtime 复用和个人词典 hotwords。 | [FunASR package 说明](https://github.com/DengNaichen/Stet/blob/main/Packages/StetEngine/Vendor/FunASRPackage/README.md)、[Fun-ASR Nano spec](https://github.com/DengNaichen/Stet/blob/main/specs/009-fun-asr-nano/spec.md) 和已合并 release [#44](https://github.com/DengNaichen/Stet/pull/44)。 |
 | [NarratoAI](https://github.com/linyqh/NarratoAI) | AI 视频解说与剪辑应用，可通过 OpenAI 兼容转写 endpoint，把字幕生成连接到自托管 FunASR 服务。 | [FunASR 字幕服务](https://github.com/linyqh/NarratoAI/blob/main/app/services/fun_asr_subtitle.py)、[配置示例](https://github.com/linyqh/NarratoAI/blob/main/config.example.toml) 和已合并 [#259](https://github.com/linyqh/NarratoAI/pull/259)。 |
 | [wyoming-faster-whisper](https://github.com/OHF-Voice/wyoming-faster-whisper) | Wyoming 协议 speech-to-text server，提供可选 FunASR backend，让本地语音助手和 Home Assistant 相关部署可以通过 Wyoming 使用 SenseVoice/FunASR。 | [FunASR handler](https://github.com/OHF-Voice/wyoming-faster-whisper/blob/master/wyoming_faster_whisper/funasr_handler.py)、[模型注册](https://github.com/OHF-Voice/wyoming-faster-whisper/blob/master/wyoming_faster_whisper/models.py) 和已合并 [#95](https://github.com/OHF-Voice/wyoming-faster-whisper/pull/95)。 |
-| [Dify FunASR 插件](https://marketplace.dify.ai/plugin/langgenius/funasr) | 面向自托管 FunASR endpoint 的 Dify 官方 speech-to-text 模型 provider。Marketplace 0.1.1 内置 SenseVoice、Fun-ASR-Nano、Paraformer 和 Paraformer English 配置，上传上限为 25 MB。 | [官方插件源码](https://github.com/langgenius/dify-official-plugins/tree/main/models/funasr)、[provider 实现](https://github.com/langgenius/dify-official-plugins/blob/main/models/funasr/provider/funasr.py)、初始集成 [#3281](https://github.com/langgenius/dify-official-plugins/pull/3281) 和 0.1.1 发布更新 [#3498](https://github.com/langgenius/dify-official-plugins/pull/3498)。 |
-| [Langflow](https://github.com/langflow-ai/langflow) | 可视化工作流与 Agent 平台，提供面向自托管 OpenAI 兼容 endpoint 的专用 FunASR speech-to-text 组件。默认连接本地 `/v1` 路径与 `sensevoice`，支持可选网关鉴权和语言选择，并说明私有服务主机所需的 SSRF allow-list 配置。 | [FunASR 组件](https://github.com/langflow-ai/langflow/blob/main/src/bundles/lfx-bundles/src/lfx_bundles/funasr/funasr_transcription.py)、[组件测试](https://github.com/langflow-ai/langflow/blob/main/src/bundles/lfx-bundles/tests/test_funasr_transcription.py) 和已合并 [#14225](https://github.com/langflow-ai/langflow/pull/14225)。 |
+| [Dify FunASR 插件](https://marketplace.dify.ai/plugin/langgenius/funasr) | 安装官方语音转写插件，将服务地址设为插件能访问的地址。若同一 Docker 网络中的服务名为 `funasr`，可填 `http://funasr:8000/v1`。默认选择 `sensevoice`，也可按服务端模型选择 `paraformer`、`paraformer-en` 或 `fun-asr-nano`。预置模型的单文件上限为 25 MB。 | [官方插件源码](https://github.com/langgenius/dify-official-plugins/tree/main/models/funasr)、[provider 实现](https://github.com/langgenius/dify-official-plugins/blob/main/models/funasr/provider/funasr.py)、[0.1.4 配置说明](https://github.com/langgenius/dify-official-plugins/blob/910192dc6d7f05b557fca1dac77bfeb5870adaaf/models/funasr/README.md)及[初始集成](https://github.com/langgenius/dify-official-plugins/pull/3281)和[预置模型更新](https://github.com/langgenius/dify-official-plugins/pull/3498)。 |
+| [Langflow](https://github.com/langflow-ai/langflow) | FunASR 转写组件已合入 `release-1.13.0`，但正式版 Langflow `1.12.1` 和 `lfx-bundles 1.1.23` **尚未包含**该组件（核验于 2026-09-10）。组件默认连接 `/v1` 与 `sensevoice`，支持可选网关鉴权、语言选择和私有主机 SSRF allow-list。发行前可直接使用 FunASR API；PR 已合并不等于安装后已有该组件。 | [已审阅组件](https://github.com/langflow-ai/langflow/blob/8a56d1b1c93c30661984f3626e8969e41cfcf10a/src/bundles/lfx-bundles/src/lfx_bundles/funasr/funasr_transcription.py)、[组件测试](https://github.com/langflow-ai/langflow/blob/8a56d1b1c93c30661984f3626e8969e41cfcf10a/src/bundles/lfx-bundles/tests/test_funasr_transcription.py)、已合并 [#14225](https://github.com/langflow-ai/langflow/pull/14225) 和 [FunASR API 入门](https://github.com/modelscope/FunASR/tree/main/examples/openai_api)。 |
 | [RAGFlow](https://github.com/infiniflow/ragflow) | RAG 与 Agent 平台，提供本地 FunASR / SenseVoice speech-to-text provider，适合自托管文档和媒体摄取工作流；同时可通过 Tongyi-Qianwen provider 使用托管 Fun-ASR-Flash speech-to-text。 | [Provider 注册](https://github.com/infiniflow/ragflow/blob/main/rag/llm/sequence2txt_model.py)、[支持模型文档](https://github.com/infiniflow/ragflow/blob/main/docs/guides/models/supported_models.mdx)、已合并 [#16473](https://github.com/infiniflow/ragflow/pull/16473) 和已合并 [#16844](https://github.com/infiniflow/ragflow/pull/16844)。 |
 | [LiveTalking](https://github.com/lipku/LiveTalking) | 实时交互数字人服务，包含本地 FunASR/SenseVoice ASR server 路径；已合并修复会串行化共享模型访问，避免并发请求在懒加载模型或 `generate()` 时竞争。 | [ASR server](https://github.com/lipku/LiveTalking/blob/main/server/asr_server.py)、[项目 README](https://github.com/lipku/LiveTalking#readme) 和已合并 [#611](https://github.com/lipku/LiveTalking/pull/611)。 |
 | [Sokuji](https://github.com/kizuna-ai-lab/sokuji) | 实时语音翻译应用，本地推理 sidecar 支持通过 FunASR 使用 GPU-native SenseVoice，并在内置模型目录中提供离线 CPU/GPU Fun-ASR-Nano 与 Fun-ASR-MLT-Nano ASR。 | [Sidecar 模型目录](https://github.com/kizuna-ai-lab/sokuji/blob/main/sidecar/sokuji_sidecar/catalog.py)、[native model catalog](https://github.com/kizuna-ai-lab/sokuji/blob/main/src/lib/local-inference/native/nativeCatalog.ts)、已合并 [#268](https://github.com/kizuna-ai-lab/sokuji/pull/268)、已合并 [#270](https://github.com/kizuna-ai-lab/sokuji/pull/270) 和已合并 [#329](https://github.com/kizuna-ai-lab/sokuji/pull/329)。 |

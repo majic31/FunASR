@@ -1,5 +1,7 @@
 # Python SDK: AutoModel
 
+> **Only need native Fun-ASR-Nano transcription?** Start with [Transformers 5.17.0](./transformers_native.md). It loads the separate `-hf` checkpoint without the FunASR toolkit. This page covers the `funasr.AutoModel` toolkit path; do not mix dependencies, parameters or output contracts.
+
 [简体中文](python_api_zh.md) | [Installation](installation/installation.md) | [Model selection](model_selection.md)
 
 `from funasr import AutoModel` runs models inside your Python process. It is not an HTTP client and does not implement the entire OpenAI API. This guide describes the implementation in this checkout, not every historical FunASR release or upstream checkpoint.
@@ -21,9 +23,10 @@ The wrapper accepts `**kwargs`, not a universally validated parameter schema. A 
 | `ngpu` | `1` | Zero selects CPU. This is not a multi-GPU serving or sharding configuration. |
 | `ncpu` | `4` | Positive CPU thread count; invalid values use the fallback and values below 1 clamp to 1. Sets process-wide PyTorch threads. |
 | `vad_model`, `punc_model`, `spk_model` | `None` | Optional components, built once. Use `vad_model`, not the rejected typo `vda_model`. |
-| `vad_kwargs`, `punc_kwargs`, `spk_kwargs` | `{}` | Component configuration dictionaries. Device is inherited; hub and CPU threads are inherited unless provided in the component dictionary. |
+| `vad_kwargs`, `punc_kwargs`, `spk_kwargs` | `{}` | Component configuration dictionaries. Device, hub and CPU threads are inherited unless explicitly provided in the component dictionary. Device inherits the resolved ASR device (after fallback). Caller dictionaries are copied before defaults are applied. |
 | `vad_model_revision`, `punc_model_revision`, `spk_model_revision` | `"master"` each | Separate component revisions, not inherited from the ASR revision. These top-level values replace `model_revision` in the component dictionaries. |
 | `spk_mode` | `"punc_segment"` | Use `"punc_segment"` or `"vad_segment"`. The validation also accepts legacy `"default"`, but the sentence-building branches do not implement it; do not select it. |
+| `max_num_spks` | `15` | Construction-time positive integer cap on automatically inferred speakers, for both spectral and UMAP/HDBSCAN clustering. An explicit `preset_spk_num` takes precedence. |
 | `disable_update` | `False` | Disables the FunASR package version check only, not model downloading. |
 | `disable_pbar` | `False` | Suppresses wrapper progress bars. |
 | `trust_remote_code` | `False` in hub loaders | Opt-in to model-supplied requirements and code paths. Review the exact files and dependencies first. |
@@ -39,7 +42,7 @@ The wrapper accepts `**kwargs`, not a universally validated parameter schema. A 
 | `batch_size_s` | `300` | VAD-path batching budget in seconds, based on longest padded segment times segment count, not a hard file-duration limit. CPU VAD processing uses single-segment batches. |
 | `batch_size_threshold_s` | `60` | VAD batching threshold for segment duration, not a VAD splitting setting. |
 | `merge_vad` | `False` | Enables merging detected VAD regions for this call. |
-| `merge_length_s` | `15` | VAD merge target read before call overrides are merged into ASR config. Set this at construction in this checkout. |
+| `merge_length_s` | `15` | Target length in seconds for merged VAD regions when `merge_vad=True`. A per-call value overrides the construction value. |
 | `cache` | No wrapper-managed session | Pass a caller-owned dictionary on every streaming call. It is not a hub/model download cache. |
 | `sentence_timestamp` | `False` | Requests sentence records in the VAD pipeline; depends on available timestamps and punctuation, with limited VAD fallback. |
 | `return_spk_res` | `True` | Includes clustered speaker results when VAD and a speaker model are configured. `False` does not avoid construction or segment embedding computation. |
@@ -48,6 +51,32 @@ The wrapper accepts `**kwargs`, not a universally validated parameter schema. A 
 | `return_raw_text` | `False` | Preserves pre-punctuation text where punctuation is applied; does not guarantee this field on every path. |
 
 `generate()` restores saved construction configuration before merging call options. Repeat request-specific options on each call; do not rely on the previous call's language, batch settings, or hotwords. This configuration reset does not establish thread safety or reset every model attribute: for example, a speaker-mode fallback mutates `self.spk_mode`. Serialize access to a shared instance unless your own concurrency tests establish otherwise.
+
+### Place submodels on separate devices
+
+> **Version requirement:** This placement contract is included in [PyPI 1.4.16](https://pypi.org/project/funasr/1.4.16/), but not in 1.4.15. Install the verified release with `python -m pip install "funasr==1.4.16"`; see the [installation guide](installation/installation.md) for dependencies. For a source installation, use a checkout containing [PR #3706](https://github.com/modelscope/FunASR/pull/3706) (merge commit [4d8e087](https://github.com/modelscope/FunASR/commit/4d8e08748c9d7cc10f3e3a01f5f4b927a8948699)). Record the installed version and imported `funasr.__file__`, plus the commit for source checkouts; a source checkout's version string alone does not establish which fixes it contains.
+
+For example, keep FSMN VAD and punctuation on CPU while ASR uses Apple Silicon MPS:
+
+```python
+model = AutoModel(
+    model="paraformer-zh",
+    device="mps",
+    vad_model="fsmn-vad",
+    vad_kwargs={"device": "cpu"},
+    punc_model="ct-punc",
+    punc_kwargs={"device": "cpu"},
+)
+results = model.generate(input="audio.wav")
+```
+
+`spk_kwargs={"device": "cpu"}` works the same way when a speaker model is configured.
+Each model resolves unavailable-device fallback independently at construction.
+The selected devices remain fixed across calls, including when shared runtime
+options are merged. A `device` passed to `generate()` is ignored for placement;
+it does not move loaded weights. Construct another `AutoModel` to change devices.
+Other runtime options, such as `hotword` and `batch_size_s`, continue to be merged.
+No internal model replacement or `ComputeScores` patch is needed.
 
 ## Local Files and Batching
 
@@ -76,7 +105,15 @@ for result in results:
 
 `batch_size=1` processes a list serially through direct inference; raise it only for a model that supports batching and after measuring memory use. `batch_size_s` has a different meaning and only controls the wrapper's VAD path. VAD segmentation is not incremental microphone streaming, and it does not guarantee unlimited recording length or bounded total memory.
 
-Use a one-dimensional mono float32 waveform with a known sample rate. For models using the common audio loader, `fs` in `generate()` describes the array's source sample rate (fallback 16000); the model frontend supplies the target rate. Do not pass a stereo matrix or a list of numbers and assume it will be treated as one waveform: a Python list is normally a list of inputs. File decoding depends on the installed audio backends. Top-level bytes are handled by `load_bytes`: recognized containers are decoded/resampled to 16 kHz, otherwise bytes are interpreted as int16 PCM without sample-rate metadata. Prefer a decoded array with an explicit rate for ambiguous inputs. See [audio loading](../funasr/utils/load_utils.py) and [byte-input tests](../tests/test_load_audio_bytes.py).
+Use a one-dimensional mono float32 waveform with a known sample rate. For models using the common audio loader, `fs` in `generate()` describes the array's source sample rate (fallback 16000); the model frontend supplies the target rate. Do not pass a stereo matrix or a list of numbers and assume it will be treated as one waveform: a Python list is normally a list of inputs. File decoding depends on the installed audio backends. With the default `input_format="auto"`, top-level bytes are handled by `load_bytes`: recognized containers are decoded/resampled to 16 kHz, otherwise bytes are interpreted as int16 PCM without sample-rate metadata. Prefer a decoded array with an explicit rate for ambiguous inputs. See [audio loading](../funasr/utils/load_utils.py) and [byte-input tests](../tests/test_load_audio_bytes.py).
+
+For known **mono signed 16-bit little-endian raw PCM**, explicitly bypass format detection:
+
+```python
+result = model.generate(input=pcm_bytes, input_format="pcm_s16le", fs=16000)
+```
+
+This option also applies to byte strings in a batch and to the VAD preprocessing path. It normalizes samples to float32 without invoking a container decoder; raw bytes can otherwise accidentally resemble a file header. It does not resample at byte-conversion time: use the actual source sample rate in `fs`. Do not select this format for WAV/MP3 file bytes, float PCM, other bit depths, big-endian samples, or interleaved stereo. A partial two-byte sample raises `ValueError`; assemble complete samples in the receiving layer. Streaming callers must still preserve their per-session `cache`, chunk settings, and final-chunk handling. This opt-in path avoids ambiguous probing, but does not diagnose every source of inference delays.
 
 `prepare_data_iterator` also accepts manifests. A `.scp` line can be `utterance_id /path/to/audio.wav`; `.jsonl` records use `{"source": "/path/to/audio.wav", "key": "utterance_id"}`. `.json` is not parsed as an arbitrary JSON array by this iterator. Do not expose unrestricted paths or URLs directly to untrusted callers.
 
@@ -90,11 +127,15 @@ from pathlib import Path
 from funasr import AutoModel
 
 parser = argparse.ArgumentParser()
-for name in ("asr_dir", "vad_dir", "punc_dir", "spk_dir", "audio"):
+path_args = ("asr_dir", "vad_dir", "punc_dir", "spk_dir", "audio")
+for name in path_args:
     parser.add_argument(name)
+parser.add_argument("--speakers", type=int, help="Known number of speakers")
 args = parser.parse_args()
-paths = {name: Path(value).expanduser().resolve(strict=True)
-         for name, value in vars(args).items()}
+if args.speakers is not None and args.speakers < 1:
+    parser.error("--speakers must be a positive integer")
+paths = {name: Path(getattr(args, name)).expanduser().resolve(strict=True)
+         for name in path_args}
 if not all(paths[name].is_dir() for name in ("asr_dir", "vad_dir", "punc_dir", "spk_dir")):
     raise ValueError("All model arguments must be complete local directories")
 model = AutoModel(
@@ -102,11 +143,13 @@ model = AutoModel(
     vad_model=str(paths["vad_dir"]),
     punc_model=str(paths["punc_dir"]),
     spk_model=str(paths["spk_dir"]),
+    max_num_spks=5,
     spk_mode="punc_segment",
     device="cpu",
     disable_update=True,
 )
-for result in model.generate(input=str(paths["audio"]), return_spk_res=True):
+for result in model.generate(input=str(paths["audio"]), return_spk_res=True,
+                             preset_spk_num=args.speakers):
     print(result.get("text", ""))
     for sentence in result.get("sentence_info", []):
         print(sentence.get("start"), sentence.get("end"),
@@ -115,7 +158,29 @@ for result in model.generate(input=str(paths["audio"]), return_spk_res=True):
 
 With `vad_model` configured, the wrapper detects regions, sorts them by duration for ASR batching, restores their order, and offsets timestamps to the original recording. Generic speaker clustering runs in this VAD path; setting only `spk_model` does not add diarization to direct inference. `punc_segment` needs usable punctuation and timestamps; missing punctuation or timestamp fields can change the mode to `vad_segment`. VAD boundaries are speech-region boundaries, not necessarily speaker changes. Labels such as `spk=0` are anonymous within a result, not verified identities or stable IDs across recordings.
 
+`AutoModel(..., max_num_spks=5)` limits automatic counting to at most five speakers. The default cap is 15. For 2,048 or more embeddings, the backend merges clusters above the cap by centroid cosine similarity and preserves noise labels. A cap below the actual speaker count can merge different people. A known count passed via `preset_spk_num` takes precedence.
+
+Passing `max_num_spks` inside `spk_kwargs` or `spk_kwargs["cb_kwargs"]` raises `TypeError`; the top-level argument is its only configuration entry point. Other clustering options, such as `merge_thr`, remain in `spk_kwargs["cb_kwargs"]`.
+
 For `sentence_timestamp=True` without speakers, the current wrapper can return VAD-aligned sentence records when both punctuation and token timestamps are absent, or when punctuation/timestamp lengths fail alignment. Other combinations can return an empty `sentence_info`, including timestamps present but no punctuation result. This flag does not create a forced aligner.
+
+### Why does a short conversation have only one speaker label?
+
+If you know two people spoke, save the example as `speakers.py` and supply `--speakers 2`. Replace all five paths with local files and directories. Omit the option to estimate the count automatically.
+
+```bash
+python speakers.py ./asr ./vad ./punc ./campp ./call.wav --speakers 2
+```
+
+The script passes `preset_spk_num=2` to `generate()` for this recording. Changing the constructor's `max_num_spks` to 2 only caps the automatic estimate. In this checkout the [clustering backend](../funasr/models/campplus/cluster_backend.py) chooses a method by the number of speaker embeddings. [CAM++](../funasr/models/campplus/utils.py) uses 1.5-second windows with a 0.75-second step within each detected speech region. File duration alone cannot tell you the count.
+
+| Embeddings | Automatic | Requested count of two |
+|---|---|---|
+| 2–19 | One group | K-means, K = 2 |
+| 20–2,047 | Spectral clustering estimates the count | Spectral clustering, K = 2 |
+| 2,048 or more | UMAP and HDBSCAN | K-means, K = 2 |
+
+One embedding cannot separate two speakers. Even with two groups, each sentence gets just one `spk` value based on total overlap. If a single sentence spans both voices, inspect its start and end times before interpreting a single label. For older installations, check [short recordings](https://github.com/modelscope/FunASR/pull/4079) and [long recordings with UMAP 0.6.0](https://github.com/modelscope/FunASR/pull/3909).
 
 ### Result Fields
 
@@ -132,6 +197,31 @@ For `sentence_timestamp=True` without speakers, the current wrapper can return V
 | `value` | A standalone VAD model's speech intervals, not ASR text. Online VAD can emit incomplete boundaries; follow that model's streaming protocol. |
 
 Additional fields such as `words`, `ctc_timestamps`, or speaker embeddings are model-specific. Do not relabel SDK milliseconds as service seconds without conversion. See [timestamp regression tests](../tests/test_paraformer_timestamp_contract.py) and the model sources below.
+
+### Consuming SenseVoice Alignment
+
+For this toolkit's SenseVoice path, request `output_timestamp=True` in `generate()`. Pair the returned `words` with `timestamp` in **milliseconds**. These are model alignment units: English subwords can merge into words, while other languages can retain character units. Neither the raw rich-tagged text nor `rich_transcription_postprocess(text)` is a character-by-character index into the timestamps. Display postprocessing and text replacements do not realign audio.
+
+For Korean, SenseVoice can return several pieces for one space-separated word, such as `접`, `시`, `의` for `접시의`. Pass `merge_korean_subwords=True` to `generate()` to join a Hangul piece to the preceding Hangul piece of the same word. Each joined unit keeps the first start and the last end. A `▁` marker, punctuation, digits and other scripts still start a new unit, so `4위` stays `4`, `위`. The default is `False`, which keeps the units above.
+
+Use this helper on each result that has alignment fields. The length check prevents silent truncation; missing fields require explicit application handling, not invented timestamps.
+
+```python
+def sensevoice_word_intervals(result):
+    words, timestamps = result.get("words"), result.get("timestamp")
+    if words is None or timestamps is None:
+        raise ValueError("This result has no word/timestamp alignment")
+    if len(words) != len(timestamps):
+        raise ValueError("Word/timestamp count mismatch")
+    return [
+        {"word": word, "start_ms": start_ms, "end_ms": end_ms}
+        for word, (start_ms, end_ms) in zip(words, timestamps)
+    ]
+```
+
+Call `sensevoice_word_intervals(result)` for a dictionary from `model.generate(..., output_timestamp=True)`. Empty aligned lists return an empty list; a no-speech result without `words` raises instead. Keep display-text cleanup separate from the aligned sequence.
+
+A fixed-checkpoint check on FunASR 1.4.15 produced 242 paired units for the public Chinese sample with ITN and 217 without ITN. An English sample had 84 display characters but 16 paired units. These results illustrate the consumption contract, not timestamp precision, transcription accuracy or a fix for every special-symbol case. See the [reproducible inputs and boundaries](https://github.com/QwenAudio/SenseVoice/issues/215#issuecomment-5615363096). This is not native Nano Transformers output and does not add speaker identity.
 
 ## Language, Hotwords, and Alignment Are Model-Specific
 
@@ -194,7 +284,7 @@ Create a new `cache={}` per stream, pass the same dictionary on every ordered ch
 1. Pin the SDK version/commit and dependency versions separately from model artifacts. Record the hub, full model ID, resolved upstream revision, configuration, and weight hashes for ASR and every auxiliary model. An alias or moving `master` is not a reproducible pin.
 2. The generic ModelScope loader forwards `model_revision` to its snapshot downloader. The generic Hugging Face helper accepts it but currently calls **`snapshot_download(model)`**, without `revision`, `local_files_only`, or `check_latest`. Do not claim `hub="hf", model_revision=...` pins that path. Some model adapters have their own loading logic; inspect the selected adapter too.
 3. For offline operation, prepare and verify complete local snapshots while online, including tokenizer/frontend files, configuration, weights, nested encoders/LLMs, and optional aligners. Pass existing local directories for all components. Local paths bypass generic hub resolution, but nested model code can still contact services or need missing dependencies; test under an actual network restriction.
-4. `disable_update=True` only skips the package update check. `check_latest=False` is not an offline guarantee, and these generic helpers do not provide a universal `local_files_only` switch. URL audio and URL hotword inputs still require network access. Cached hub aliases may still trigger hub requests.
+4. `disable_update=True` only skips the package update check. `check_latest=False` is not an offline guarantee, and these generic helpers do not provide a universal `local_files_only` switch. URL audio and URL hotword inputs still require network access. Cached hub aliases may still trigger hub requests. In this checkout, set `FUNASR_MODELSCOPE_LOCAL_ONLY=1` in the backend process to use only cached ModelScope snapshots by ID or alias. Preload the main and auxiliary models with the same revision and cache location. Pair it with `disable_update=True`. This setting leaves Hugging Face, custom adapters, remote code and URL inputs unchanged. See [the LocalAI example](localai.md) for the two-model setup and a workaround for 1.4.29.
 5. Keep `trust_remote_code=False` unless audited model code requires otherwise. ModelScope's generic loader can import `remote_code` (default `"model"`) when trusted; both generic hub loaders can install a model's `requirements.txt` when trusted, while their code-import behavior is not identical. A local snapshot is not automatically safe code.
 
 The FunASR software is [MIT-licensed](../LICENSE); model weights, datasets, third-party adapters, and dependencies can have different licenses. Review the selected model's own license and usage conditions before redistribution or deployment.
@@ -207,6 +297,7 @@ The FunASR software is [MIT-licensed](../LICENSE); model weights, datasets, thir
 | `funasr-server` | Packaged [CLI](../funasr/bin/server.py) creates [the server app](../funasr/bin/_server_app.py). Its `/v1/audio/transcriptions` endpoint is an OpenAI-style speech subset; `/asr` is a separate service-specific endpoint. Form fields, defaults, units, and speaker behavior belong to that server, not `generate()`. |
 | Example OpenAI-compatible server | [The example server](../examples/openai_api/server.py) is a different implementation from the packaged app. Use its [OpenAPI reference](../examples/openai_api/OPENAPI.md), [client recipes](../examples/openai_api/CLIENTS.md), and [security/gateway guide](../examples/openai_api/SECURITY.md), then compare the deployed server's live `/openapi.json`. Do not assume their defaults or response fields are identical. |
 | vLLM | `AutoModelVLLM`, FunASR's model-specific services, and native `vllm serve` are distinct entry points. Neither the SDK's `cache` nor a transcription HTTP endpoint proves realtime-session compatibility. Follow the [vLLM guide](vllm_guide.md) for the chosen route and checkpoint format. |
+| Qwen-Audio-Jev split engine | Pass a decision dictionary or list of dictionaries to `AutoModelVLLM.generate(inputs, key=..., jev_base_dir=...)`. Each row contains `key` and `decision`. The [Jev batch example](../examples/qwen_audio_jev/README.md#jev-vllm) shows how to read the answer to a Choice question. |
 | llama.cpp / GGUF | Separate C++ executables and GGUF artifacts, not the Python `AutoModel` kwargs or result schema. Use the [runtime guide](../runtime/llama.cpp/README.md). VAD alone is not speaker diarization. |
 
 The [Hydra inference entry point](../funasr/bin/inference.py) constructs `AutoModel` from configuration and calls `generate()`; it does not turn every CLI/config key into an HTTP form field. Before exposing any service, enforce authentication, TLS, upload limits, timeouts, and access restrictions at the appropriate boundary. A placeholder OpenAI-client API key is not access control.

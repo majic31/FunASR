@@ -19,23 +19,25 @@ def load_cmvn(cmvn_file):
             cmvn_file: TODO.
         """
     with open(cmvn_file, "r", encoding="utf-8") as f:
-        lines = f.readlines()
+        lines = [line for line in f.readlines() if line.split()]
     means_list = []
     vars_list = []
     for i in range(len(lines)):
         line_item = lines[i].split()
         if line_item[0] == "<AddShift>":
-            line_item = lines[i + 1].split()
-            if line_item[0] == "<LearnRateCoef>":
+            line_item = lines[i + 1].split() if i + 1 < len(lines) else []
+            if line_item and line_item[0] == "<LearnRateCoef>":
                 add_shift_line = line_item[3 : (len(line_item) - 1)]
                 means_list = list(add_shift_line)
                 continue
         elif line_item[0] == "<Rescale>":
-            line_item = lines[i + 1].split()
-            if line_item[0] == "<LearnRateCoef>":
+            line_item = lines[i + 1].split() if i + 1 < len(lines) else []
+            if line_item and line_item[0] == "<LearnRateCoef>":
                 rescale_line = line_item[3 : (len(line_item) - 1)]
                 vars_list = list(rescale_line)
                 continue
+    if not means_list or not vars_list:
+        raise ValueError(f"No <AddShift>/<Rescale> statistics found in cmvn file: {cmvn_file}")
     means = np.array(means_list).astype(np.float32)
     vars = np.array(vars_list).astype(np.float32)
     cmvn = np.array([means, vars])
@@ -171,7 +173,7 @@ class WavFrontend(nn.Module):
             mat = kaldi.fbank(
                 waveform,
                 num_mel_bins=self.n_mels,
-                frame_length=min(self.frame_length,waveform_length/self.fs*1000),
+                frame_length=min(self.frame_length, waveform_length / self.fs * 1000),
                 frame_shift=self.frame_shift,
                 dither=self.dither,
                 energy_floor=0.0,
@@ -210,17 +212,19 @@ class WavFrontend(nn.Module):
         for i in range(batch_size):
             waveform_length = input_lengths[i]
             waveform = input[i][:waveform_length]
-            waveform = waveform * (1 << 15)
+            if self.upsacle_samples:
+                waveform = waveform * (1 << 15)
             waveform = waveform.unsqueeze(0)
             mat = kaldi.fbank(
                 waveform,
                 num_mel_bins=self.n_mels,
-                frame_length=self.frame_length,
+                frame_length=min(self.frame_length, waveform_length / self.fs * 1000),
                 frame_shift=self.frame_shift,
                 dither=self.dither,
                 energy_floor=0.0,
                 window_type=self.window,
                 sample_frequency=self.fs,
+                snip_edges=self.snip_edges,
             )
 
             feat_length = mat.size(0)
@@ -486,6 +490,7 @@ class WavFrontendOnline(nn.Module):
         lfr_splice_frame_idxs = []
         for i in range(batch_size):
             mat = input[i, : input_lengths[i], :]
+            lfr_splice_frame_idx = mat.size(0)
             if self.lfr_m != 1 or self.lfr_n != 1:
                 # update self.lfr_splice_cache in self.apply_lfr
                 # mat, self.lfr_splice_cache[i], lfr_splice_frame_idx = self.apply_lfr(mat, self.lfr_m, self.lfr_n, self.lfr_splice_cache[i],

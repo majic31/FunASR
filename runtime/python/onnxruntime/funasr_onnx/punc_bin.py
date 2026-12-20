@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import List, Union, Tuple
 import numpy as np
 import json
+from ._export import load_auto_model
 from .utils.utils import ONNXRuntimeError, OrtInferSession, get_logger, read_yaml
 from .utils.utils import (
     TokenIDConverter,
@@ -57,12 +58,7 @@ class CT_Transformer:
             model_file = os.path.join(model_dir, "model_quant.onnx")
         if not os.path.exists(model_file):
             print(".onnx does not exist, begin to export onnx")
-            try:
-                from funasr import AutoModel
-            except ImportError as e:
-                raise ImportError(
-                    "You are exporting onnx, please install funasr and try it again. To install funasr, you could:\n" "\npip3 install -U funasr\n" "For the users in China, you could install with the command:\n" "\npip3 install -U funasr -i https://mirror.sjtu.edu.cn/pypi/web/simple"
-                ) from e
+            AutoModel = load_auto_model()
 
             model = AutoModel(model=model_dir)
             model_dir = model.export(type="onnx", quantize=quantize, **kwargs)
@@ -99,6 +95,8 @@ class CT_Transformer:
             split_text = self.code_mix_split_words_jieba(text)
         else:
             split_text = code_mix_split_words(text)
+        if not split_text:
+            return "", []
         split_text_id = self.converter.tokens2ids(split_text)
         mini_sentences = split_to_mini_sentence(split_text, split_size)
         mini_sentences_id = split_to_mini_sentence(split_text_id, split_size)
@@ -196,6 +194,9 @@ class CT_Transformer_VadRealtime(CT_Transformer):
         cache_key = "cache"
         assert cache_key in param_dict
         cache = param_dict[cache_key]
+        # An empty chunk adds no text and must not reprocess pending words.
+        if not text.strip():
+            return "", [], cache if cache is not None else []
         if cache is not None and len(cache) > 0:
             precache = "".join(cache)
         else:
